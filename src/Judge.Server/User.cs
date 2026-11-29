@@ -18,14 +18,26 @@ public record User
     public DateTimeOffset? RatingUpdatedAt { get; set; }
     // In-site Elo rating, settled automatically when a rated contest finishes; null = unrated yet.
     public int? SiteRating { get; set; }
+    // 贡献值：内测（training 比赛）参与自动 +2，管理员可手动加减；资料页展示总数。
+    public int Contribution { get; set; }
+    // 展示头衔：管理员授予（honors 系统中 type=title 的荣誉），名字旁 chip 展示；空 = 无头衔。
+    public string DisplayedTitle { get; set; } = "";
+    // 每周目标：计划完成的（去重）AC 题数；0 = 未设置。仅个人训练展示用，进度在 /api/training 计算。
+    public int WeeklyGoalAc { get; set; }
     public bool Anonymous { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 
-    public void Validate()
+    public void Validate(bool personal = false)
     {
         // 学号是成员资格的唯一绑定：浙江科技大学学号为纯数字，且全站唯一（SaveUser 强制）。
-        if (!System.Text.RegularExpressions.Regex.IsMatch(StudentId, @"^\d{4,12}$")) throw new InvalidDataException("请填写浙江科技大学学号（4–12 位数字）");
+        // 个人训练站（personal=true）下同一字段按「用户名」语义使用：2–32 位字母数字与常见符号。
+        if (personal
+            ? !System.Text.RegularExpressions.Regex.IsMatch(StudentId, @"^[A-Za-z0-9_@.\-]{2,32}$")
+            : !System.Text.RegularExpressions.Regex.IsMatch(StudentId, @"^\d{4,12}$"))
+            throw new InvalidDataException(personal ? "用户名应为 2–32 位字母、数字或 _ @ . -" : "请填写浙江科技大学学号（4–12 位数字）");
         if (string.IsNullOrWhiteSpace(Name) || Name.Length > 50) throw new InvalidDataException("姓名应为 1–50 字符");
+        // 个人模式邮箱可选：单人自用没有按邮箱找回/查重的场景；填了才校验格式。
+        if (personal && Email.Length == 0) return;
         if (Email.Length > 254 || !System.Text.RegularExpressions.Regex.IsMatch(Email, @"^[^@\s]+@[^@\s]+\.[^@\s]+$")) throw new InvalidDataException("邮箱格式不正确");
     }
     public static void ValidatePassword(string password)

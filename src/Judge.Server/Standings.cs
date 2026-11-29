@@ -6,7 +6,7 @@ namespace Judge.Server;
 public record RatingEntry(string ContestId, string ContestTitle, int Rating, int Delta, DateTimeOffset At);
 
 public record StandingsProblem(string ProblemId, string Letter, string Title, int Rating);
-public record StandingsCell(int Attempts, bool Accepted, int AcMinutes, bool Pending);
+public record StandingsCell(int Attempts, bool Accepted, int AcMinutes, bool Pending, bool Frozen = false);
 public record StandingsRow(int Rank, string UserId, string Name, string StudentId, bool Anonymous, int Solved, int Penalty, DateTimeOffset? LastAcAt, List<StandingsCell> Cells);
 public record StandingsResponse(string ContestId, string Title, string Phase, bool Rated, bool Settled, DateTimeOffset? StartsAt, DateTimeOffset? EndsAt, List<StandingsProblem> Problems, List<StandingsRow> Rows);
 
@@ -20,13 +20,19 @@ public static class Standings
     public const int InitialRating = 1500;
     public const int MaxDelta = 350;
 
-    public static StandingsResponse Build(Contest contest, List<Problem> problems, List<User> users, List<Submission> submissions)
+    // 封榜判定：进行中、开启 FreezeMinutes 且已进入结束前 N 分钟窗口（结束即自动解冻）。
+    public static bool FrozenNow(Contest contest, DateTimeOffset now)
+        => contest.FreezeMinutes > 0 && contest.Phase(now) == "running" && contest.EndsAt != null && now >= contest.EndsAt.Value.AddMinutes(-contest.FreezeMinutes);
+
+    // freezeCutoff：封榜时刻。该时刻起的提交不参与排名计算；格子对 viewer 本人显示真实判定（自己知道过没过），
+    // 对他人一律冻结「?」（仅能看到提交次数）；管理端视图传 cutoff=null 看全量实时。
+    public static StandingsResponse Build(Contest contest, List<Store.ProblemSummary> problems, List<User> users, List<Submission> submissions, DateTimeOffset? freezeCutoff = null, string? viewerUserId = null)
     {
         var (from, to) = contest.Window();
         var byId = problems.ToDictionary(p => p.Id);
         var ordered = contest.ProblemIds.Where(byId.ContainsKey).ToList();
-        var meta = ordered.Select((id, i) => new StandingsProblem(id, ((char)('A' + i)).ToString(), byId[id].Title, byId[id].Rating)).ToList();
-        // (user, problem) → submission log, restricted to attributed submissions inside the window.
+        var meta = ordered.Select(id => new StandingsProblem(id, contest.Label(contest.ProblemIds.IndexOf(id), id), byId[id].Title, byId[id].Rating)).ToList();
+        // (user, problem) → 全量提交（窗口内）。排名基于 cutoff 前的部分；cutoff 后的提交只影响本人格子与冻结标记。
         var log = new Dictionary<(string UserId, string ProblemId), List<Submission>>();
         foreach (var s in submissions)
         {
@@ -42,13 +48,22 @@ public static class Standings
             DateTimeOffset? lastAc = null;
             foreach (var problemId in ordered)
             {
-                var list = log.TryGetValue((userId, problemId), out var l) ? l : [];
-                list.Sort((a, b) => a.CreatedAt.CompareTo(b.CreatedAt));
-                var firstAc = list.FirstOrDefault(s => s.Status == "AC");
-                int wrong = firstAc == null ? list.Count : list.TakeWhile(s => s.Status != "AC").Count();
-                int acMinutes = firstAc == null ? 0 : Math.Max(0, (int)Math.Floor((firstAc.CreatedAt - from).TotalMinutes));
-                if (firstAc != null) { solved++; penalty += acMinutes + PenaltyPerWrong * wrong; lastAc = lastAc == null || firstAc.CreatedAt > lastAc ? firstAc.CreatedAt : lastAc; }
-                cells.Add(new StandingsCell(list.Count, firstAc != null, acMinutes, list.Any(s => JudgeQueue.IsActive(s.Status))));
+                var full = log.TryGetValue((userId, problemId), out var l) ? l : [];
+                full.Sort((a, b) => a.CreatedAt.CompareTo(b.CreatedAt));
+                // 排名口径：封榜前的提交。
+                var pre = freezeCutoff != null ? full.Where(s => s.CreatedAt < freezeCutoff).ToList() : full;
+                var preFirstAc = pre.FirstOrDefault(s => s.Status == "AC");
+                int preWrong = preFirstAc == null ? pre.Count : pre.TakeWhile(s => s.Status != "AC").Count();
+                int preAcMinutes = preFirstAc == null ? 0 : Math.Max(0, (int)Math.Floor((preFirstAc.CreatedAt - from).TotalMinutes));
+                if (preFirstAc != null) { solved++; penalty += preAcMinutes + PenaltyPerWrong * preWrong; lastAc = lastAc == null || preFirstAc.CreatedAt > lastAc ? preFirstAc.CreatedAt : lastAc; }
+                bool cellFrozen = freezeCutoff != null && full.Any(s => s.CreatedAt >= freezeCutoff);
+                // 格子展示口径：本人（或管理端 cutoff=null）看真实结果；他人只看到封榜前的状态 + 提交次数。
+                var shown = viewerUserId != null && viewerUserId == userId ? full : pre;
+                var shownFirstAc = shown.FirstOrDefault(s => s.Status == "AC");
+                int shownWrong = shownFirstAc == null ? shown.Count : shown.TakeWhile(s => s.Status != "AC").Count();
+                int shownAcMinutes = shownFirstAc == null ? 0 : Math.Max(0, (int)Math.Floor((shownFirstAc.CreatedAt - from).TotalMinutes));
+                bool pending = shown.Any(s => JudgeQueue.IsActive(s.Status));
+                cells.Add(new StandingsCell(full.Count, shownFirstAc != null, shownAcMinutes, cellFrozen || pending, cellFrozen));
             }
             raw.Add((userId, solved, penalty, lastAc, cells));
         }
@@ -121,7 +136,7 @@ public static class Standings
             var changes = new List<(string, int, int)>();
             if (participants.Count >= 2)
             {
-                var response = Build(fresh, store.Problems(), store.Users(), store.AllSubmissions());
+                var response = Build(fresh, store.ProblemSummaries(), store.Users(), store.AllSubmissions());
                 // Build() returns rows already ordered by final standing; Elo works off that order.
                 var ordered = response.Rows.Select(r => (r.Solved, r.Penalty)).ToList();
                 var average = AverageRanks(ordered);
@@ -140,6 +155,8 @@ public static class Standings
                     user.SiteRating = rating;
                     store.SaveUser(user, false);
                     store.AddRating(userId, new RatingEntry(fresh.Id, fresh.Title, rating, delta, DateTimeOffset.UtcNow));
+                    // 消息通知：rating 结算变动（delta 带正负号）。
+                    store.AddNotification(new Notification { UserId = userId, Type = "rating", Title = "校内 rating 已结算", Body = $"{fresh.Title}：{(delta >= 0 ? "+" : "")}{delta} → {rating}", ContestId = fresh.Id });
                 }
             }
             fresh.Settled = true;

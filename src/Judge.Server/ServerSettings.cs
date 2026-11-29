@@ -81,6 +81,49 @@ public static class ServerSettings
     public static int RetainProblemVersions(string data) => IntSetting(data, "retainProblemVersions", "ACM_RETAIN_PROBLEM_VERSIONS");
     public static int RetainSubmissions(string data) => IntSetting(data, "retainSubmissions", "ACM_RETAIN_SUBMISSIONS");
 
+    // —— 个人训练站模式：前端隐藏比赛/排行榜入口、注册通道只对第一个账号开放（切回 false 即恢复比赛形态） ——
+    public static bool PersonalMode(string data)
+    {
+        var settings = Read(data);
+        var raw = settings.TryGetValue("personalMode", out var value) ? value : Environment.GetEnvironmentVariable("ACM_PERSONAL_MODE");
+        return string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase);
+    }
+    // 站点显示名：登录页副标题与浏览器标题；空串由前端回退内置文案。
+    public static string SiteTitle(string data)
+    {
+        var settings = Read(data);
+        return settings.TryGetValue("siteTitle", out var value) ? value.Trim() : Environment.GetEnvironmentVariable("ACM_SITE_TITLE") ?? "";
+    }
+
+    // —— 回解（contest-review）本地联动桥：操作员显式配置才启用。URL 永不来自用户输入（先例 CodeforcesScrape.PageBase）； ——
+    // 回环地址仅因显式配置出现——桥的本质就是连接同机运行的回解（127.0.0.1:3210）。
+    public static string ReviewBridgeUrl(string data)
+    {
+        var settings = Read(data);
+        var raw = settings.TryGetValue("reviewBridgeUrl", out var value) ? value.Trim() : Environment.GetEnvironmentVariable("ACM_REVIEW_BRIDGE") ?? "";
+        if (raw.Length == 0) return "";
+        if (!raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("reviewBridgeUrl 配置无效：必须是 http(s) 地址");
+        return raw.TrimEnd('/');
+    }
+    // AC 后是否自动把回解复习标记为完成（false = 只记一次做题尝试，掌握与否由回解侧确认）。
+    public static bool ReviewBridgeAutoComplete(string data)
+    {
+        var settings = Read(data);
+        var raw = settings.TryGetValue("reviewBridgeAutoComplete", out var value) ? value : Environment.GetEnvironmentVariable("ACM_REVIEW_BRIDGE_AUTO");
+        return raw == null || string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase);
+    }
+    // judge-data 只读数据面的令牌：一次性生成并持久化（同 sessionSecret 模式），供回解侧反向拉取测评机数据。
+    public static string ReviewBridgeToken(string data)
+    {
+        if (Environment.GetEnvironmentVariable("ACM_REVIEW_BRIDGE_TOKEN") is { Length: > 0 } fromEnv) return fromEnv;
+        var settings = Read(data);
+        if (settings.TryGetValue("reviewBridgeToken", out var token) && token.Length > 0) return token;
+        token = RandomNumberGenerator.GetHexString(32, lowercase: true);
+        Merge(data, new KeyValuePair<string, string>("reviewBridgeToken", token));
+        return token;
+    }
+
     // Contestants sign in with their own accounts; the former ACM_OJ_OPEN/ACM_AUTH anonymous modes
     // were removed when the user system landed.
     private static int IntSetting(string data, string key, string env)
@@ -90,9 +133,20 @@ public static class ServerSettings
         return int.TryParse(raw, out var parsed) && parsed >= 0 ? parsed : 0;
     }
 
-    public static void Save(string data, string compiler, int parallelism)
+    public static void Save(string data, string compiler, int parallelism, string? siteTitle = null, bool? personalMode = null, string? reviewBridgeUrl = null, bool? reviewBridgeAutoComplete = null)
     {
         // Merge: settings.json also holds token/allowedHosts/rateLimit, which must survive a save.
-        Merge(data, new KeyValuePair<string, string>("compiler", compiler), new("parallelism", parallelism.ToString()));
+        var values = new List<KeyValuePair<string, string>> { new("compiler", compiler), new("parallelism", parallelism.ToString()) };
+        if (siteTitle != null) values.Add(new("siteTitle", siteTitle));
+        if (personalMode.HasValue) values.Add(new("personalMode", personalMode.Value ? "true" : "false"));
+        if (reviewBridgeUrl != null)
+        {
+            var url = reviewBridgeUrl.Trim();
+            if (url.Length > 0 && !url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("回解桥地址必须是 http(s) 地址（留空关闭联动）");
+            values.Add(new("reviewBridgeUrl", url));
+        }
+        if (reviewBridgeAutoComplete.HasValue) values.Add(new("reviewBridgeAutoComplete", reviewBridgeAutoComplete.Value ? "true" : "false"));
+        Merge(data, values.ToArray());
     }
 }

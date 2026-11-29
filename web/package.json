@@ -10,9 +10,10 @@
     "test": "node --experimental-strip-types --test tests/*.test.mjs"
   },
   "dependencies": {
-    "@langchain/core": "^1.2.17",
-    "@langchain/openai": "^1.6.2",
+    "@ai-sdk/openai-compatible": "^3.0.87",
+    "ai": "^7.0.165",
     "dompurify": "^3.2.7",
+    "katex": "^0.19.1",
     "lucide-vue-next": "^0.545.0",
     "marked": "^16.4.0",
     "monaco-editor": "^0.55.1",

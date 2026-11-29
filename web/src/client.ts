@@ -1,11 +1,22 @@
 import { ref } from 'vue';
-import type { UserInfo } from './types';
+import type { FeatureInfo, UserInfo, UserHonorRow } from './types';
 
 // Shared API client for both the contestant OJ page and the admin console.
 export const needsToken = ref(false);
 export const needsAuth = ref(false);
 export const token = ref(localStorage.getItem('acm-token') ?? '');
 export const currentUser = ref<UserInfo>();
+// 当前登录用户的勋章墙与警告数（/api/users/me 附带），退出即清空。
+export const myHonors = ref<UserHonorRow[]>([]);
+export const myWarnings = ref(0);
+// 站点特性（开放端点 /api/features）：个人模式开关、站点显示名、注册通道是否开放。
+// 登录页即需要（决定注册页签与文案），所以未登录也要能拉。
+export const features = ref<FeatureInfo>({ personalMode: false, siteTitle: '', canRegister: true });
+export async function loadFeatures(): Promise<FeatureInfo> {
+  features.value = await fetch('/api/features').then(r => { if (!r.ok) throw new Error('请求失败'); return r.json(); });
+  if (features.value.siteTitle) document.title = features.value.siteTitle;
+  return features.value;
+}
 
 export async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch('/api' + url, { ...init, headers: init?.body instanceof FormData ? init.headers : { 'Content-Type': 'application/json', ...init?.headers } });
@@ -17,7 +28,7 @@ export async function api<T>(url: string, init?: RequestInit): Promise<T> {
     if (adminGate) needsToken.value = true; else needsAuth.value = true;
     throw new Error(body.error || (adminGate ? '需要访问令牌' : '请先登录'));
   }
-  if (!response.ok) { const body = await response.json().catch(() => ({})); throw new Error(body.error || `请求失败 (${response.status})`); }
+  if (!response.ok) { const body = await response.json().catch(() => ({})); throw new Error(body.error || `请求失败 (${response.status})，请检查网络后重试`); }
   return response.status === 204 || response.headers.get('content-length') === '0' ? undefined as T : response.json();
 }
 export async function loginRequest() {
@@ -29,8 +40,10 @@ export async function loginRequest() {
 
 // —— 用户会话：注册 / 登录 / 退出 / 当前用户 ——
 export async function loadMe(): Promise<UserInfo | undefined> {
-  const data = await fetch('/api/users/me').then(r => r.ok ? r.json() : { user: null }).catch(() => ({ user: null })) as { user: UserInfo | null };
+  const data = await fetch('/api/users/me').then(r => r.ok ? r.json() : { user: null }).catch(() => ({ user: null })) as { user: UserInfo | null; honors?: UserHonorRow[]; warnings?: number };
   currentUser.value = data.user ?? undefined;
+  myHonors.value = data.honors ?? [];
+  myWarnings.value = data.warnings ?? 0;
   return currentUser.value;
 }
 export async function registerUser(body: { studentId: string; name: string; email: string; password: string }): Promise<UserInfo> {
@@ -53,4 +66,6 @@ export async function userLogout() {
   const response=await fetch('/api/users/logout', { method: 'POST' });
   if (!response.ok) throw new Error('退出失败，请检查连接后重试');
   currentUser.value = undefined;
+  myHonors.value = [];
+  myWarnings.value = 0;
 }

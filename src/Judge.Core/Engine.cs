@@ -35,10 +35,12 @@ public sealed partial class Engine(JudgeRequest request, Action<JudgeResult>? pr
             foreach (var (name, source) in tools)
                 if (!string.IsNullOrWhiteSpace(source) && !await Compile(name, source, true, token)) return result;
             result.Status = "Running"; Publish();
-            for (int i = 0; i < P.Tests.Count; i++)
+            // 展示型样例（SampleOnly，如交互题的交互时序）不参与评测，进度 total 按实际参与点计。
+            var active = P.Tests.Select((test, index) => (test, index)).Where(x => !x.test.SampleOnly).ToList();
+            for (int k = 0; k < active.Count; k++)
             {
                 token.ThrowIfCancellationRequested();
-                var test = P.Tests[i];
+                var (test, i) = active[k];
                 var dir = Path.Combine(Root, $"case-{i:D4}"); Directory.CreateDirectory(dir);
                 await File.WriteAllTextAsync(Path.Combine(dir, "input.txt"), test.Input, new UTF8Encoding(false), token);
                 await File.WriteAllTextAsync(Path.Combine(dir, "answer.txt"), test.Answer, new UTF8Encoding(false), token);

@@ -9,6 +9,81 @@ export function judgeTools(p:Pick<Problem,'mode'|'managedCommunication'|'flow'>)
   if(p.mode==='Multiprocess')return {required:['manager'],optional:[],guide:'manager 通过 acm_manager.hpp 调度同一程序的多个实例。argv[1] 为实例编号，argv[2] 为总数；每个实例分别限额，最终取最大值。'};
   return {required:[],optional:[],guide:'标准评测由引擎按 ASCII 空白拆分 token，逐个精确比较。无需判题源码，不做浮点容差或数值转换。'};
 }
+// 判题程序最小模板：可编译、协议正确，作为新手起点；切换评测类型且对应槽位为空时自动预填。
+export const toolTemplates: Record<JudgeTool, string> = {
+  checker: `// 最小特判模板：按 token 比较；需要浮点容差 / 多解判定时在标注处扩展（testlib.h 已内置可用）。
+#include <bits/stdc++.h>
+using namespace std;
+
+int main(int argc, char** argv) {
+    if (argc < 4) return 2;                       // argv: 题面输入 选手输出 标准答案
+    ifstream in(argv[1]), out(argv[2]), ans(argv[3]);
+    string expected, actual;
+    while (ans >> expected) {
+        if (!(out >> actual)) return 1;           // 选手输出缺 token -> WA
+        if (actual != expected) return 1;         // TODO: 在此替换自定义判定逻辑
+    }
+    string extra;
+    if (out >> extra) return 2;                   // 多余输出 -> PE
+    return 0;                                     // 全部一致 -> AC
+}
+`,
+  interactor: `// 最小交互器模板：argv[1]=题面输入，stdin/stdout 与选手双向管道；每条输出务必换行并 flush（endl）。
+// 读到选手非法输出时回 -1 并以非 0 退出；完整协议按题面改写。
+#include <bits/stdc++.h>
+using namespace std;
+
+int main(int argc, char** argv) {
+    if (argc < 2) return 2;
+    ifstream input(argv[1]);
+    int t;
+    if (!(input >> t)) return 2;
+    cout << t << endl;                            // 先发给选手数据组数
+    while (t--) {
+        long long x;
+        input >> x;
+        cout << x << endl;                        // TODO: 按题面协议发送数据
+        long long reply;
+        if (!(cin >> reply)) return 1;            // 选手未应答
+        if (reply != x * 2) { cout << -1 << endl; return 1; }  // TODO: 按题面校验应答
+    }
+    return 0;
+}
+`,
+  manager: `// 最小 manager 模板（acm_manager.hpp 已内置）：init 读取输入/答案路径 -> 向各实例分发 -> 收输出判定。
+// 通信题的两轮 start 协议与更多形态参考 examples/Communication.zip 与「双泊对照」示例。
+#include "acm_manager.hpp"
+#include <fstream>
+#include <sstream>
+using namespace std;
+
+int main() {
+    auto init = acm::receive();
+    ifstream in(init["inputPath"].get<string>()), ans(init["answerPath"].get<string>());
+    long long expected;
+    ans >> expected;
+    long long a, b;
+    in >> a >> b;                                  // TODO: 按题面协议拆分与分发数据
+    acm::send(0, to_string(a) + "\\n");
+    acm::send(1, to_string(b) + "\\n");
+    acm::close(0);
+    acm::close(1);
+    string outs[2];
+    int exited = 0;
+    long long sum = 0;
+    while (exited < 2) {
+        auto e = acm::receive();
+        string type = e.value("type", "");
+        if (type == "exit") exited++;
+        else if (type == "output") { string s = acm::decode(e["data"]); istringstream ss(s); long long v = 0; ss >> v; sum += v; }
+        else return 3;                             // 协议外事件
+    }
+    // TODO: 按题面校验各实例输出（示例：两实例输出之和等于期望）
+    acm::verdict(sum == expected ? "AC" : "WA", sum == expected ? "" : "sum mismatch");
+    return 0;
+}
+`,
+};
 export function bruteAssessment(rows:{verdict:string}[]) {
   const failed=rows.find(row=>row.verdict!=='AC');
   if(!failed)return {tone:'brute-warn',text:'该程序通过了当前全部数据。这只能说明现有数据尚未区分它；是否需要强化取决于程序本身与题目约束。'};

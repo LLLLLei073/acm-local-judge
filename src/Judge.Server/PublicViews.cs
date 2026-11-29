@@ -6,12 +6,15 @@ namespace Judge.Server;
 // that embeds answers or judge logic (other tests, judge-tool sources, flow expectations) is stripped.
 public static class PublicViews
 {
-    public static object Problem(Problem p) => new
+    public static object Problem(Problem p, string authorName = "", string contestLabel = "", string contestTitle = "", string editorial = "") => new
     {
         p.Id, p.Title, p.Statement, p.Mode, p.Limits, p.JudgeLimits, p.Rating, p.Published,
         checker = "", interactor = "", manager = "", exampleSource = Starter(p.Mode),
         p.ManagedCommunication, p.FirstMarker, p.SecondMarker, p.ProcessCount, p.Protocol,
         revealExpected = false,
+        // 出题人以姓名公开（署名是管理员分配的角色，不受排行榜匿名设置影响）；账号编号不下发。
+        // 题解由调用方按可见性规则（手动公开或所属比赛已结束）决定是否下发。
+        authorName, contestLabel, contestTitle, editorial, p.Tags,
         tests = p.Tests.Select((t,i)=>i==0?t:new TestData(t.Name,"","")),
         flow = (object?)null,
         communicationSample = Sample(p)
@@ -60,6 +63,9 @@ public static class PublicViews
         cfRank = user.CodeforcesRank,
         ratingUpdatedAt = user.RatingUpdatedAt,
         siteRating = user.SiteRating,
+        contribution = user.Contribution,
+        displayedTitle = user.DisplayedTitle,
+        weeklyGoalAc = user.WeeklyGoalAc,
         user.Anonymous,
         user.CreatedAt
     };
