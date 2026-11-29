@@ -313,7 +313,7 @@ app.MapGet("/api/environment", (JudgeQueue q, HttpContext ctx) =>
 {
     string compiler = ServerSettings.Compiler(data);
     bool admin = ctx.Items["acmAdmin"] is true;
-    return new { app = "acm-local-judge", os = System.Runtime.InteropServices.RuntimeInformation.OSDescription, compiler = admin ? compiler : "", compilerExists = admin && File.Exists(compiler), workerReady = File.Exists(Path.Combine(root, "artifacts/worker/Judge.Worker.dll")), standard = "C++23", memoryMetric = OperatingSystem.IsWindows() ? "Windows 提交内存峰值" : "Linux RSS 峰值", trustedOnly = true, parallelism = ServerSettings.Parallelism(data), rateLimit = admin ? ServerSettings.RateLimit(data) : 0, judging = q.Running, queued = q.Queued, reviewBridgeUrl = admin ? ServerSettings.ReviewBridgeUrl(data) : "", reviewBridgeAutoComplete = admin && ServerSettings.ReviewBridgeAutoComplete(data) };
+    return new { app = "acm-local-judge", os = System.Runtime.InteropServices.RuntimeInformation.OSDescription, compiler = admin ? compiler : "", compilerExists = admin && File.Exists(compiler), workerReady = File.Exists(Path.Combine(root, "artifacts/worker/Judge.Worker.dll")), standard = "C++23", memoryMetric = OperatingSystem.IsWindows() ? "Windows 提交内存峰值" : "Linux RSS 峰值", trustedOnly = true, parallelism = ServerSettings.Parallelism(data), rateLimit = admin ? ServerSettings.RateLimit(data) : 0, judging = q.Running, queued = q.Queued, reviewBridgeUrl = admin ? ServerSettings.ReviewBridgeUrl(data) : "", reviewBridgeAutoComplete = admin && ServerSettings.ReviewBridgeAutoComplete(data), cfScraper = admin ? ServerSettings.CfScraper(data) : "" };
 });
 // 站点特性（登录页即用，开放端点）：个人模式开关、站点显示名、注册通道是否还开着。
 app.MapGet("/api/features", (Store s) =>
@@ -348,7 +348,10 @@ app.MapPut("/api/settings", (Dictionary<string,string> values) =>
         if (rba is not ("true" or "false")) throw new InvalidDataException("reviewBridgeAutoComplete 必须是 true 或 false");
         reviewBridgeAutoComplete = rba == "true";
     }
-    ServerSettings.Save(data, path, parallelism, siteTitle, personalMode, reviewBridgeUrl, reviewBridgeAutoComplete); return Results.Ok();
+    // CF 抓取回退启动器（可选键，缺省保持原值不动）。
+    string? cfScraper = null;
+    if (values.TryGetValue("cfScraper", out var cs)) cfScraper = cs;
+    ServerSettings.Save(data, path, parallelism, siteTitle, personalMode, reviewBridgeUrl, reviewBridgeAutoComplete, cfScraper); return Results.Ok();
 });
 app.MapGet("/api/problems", (Store s, HttpContext ctx) =>
 {
@@ -552,7 +555,7 @@ app.MapPost("/api/packages/preview-multi", async (HttpRequest req, CancellationT
 // 用户输入只用于提取题号，请求地址恒为 codeforces.com 规范化 URL（ACM_CF_PAGE 供测试打桩覆盖）。
 app.MapPost("/api/packages/codeforces", async (CfScrapeBody body, CancellationToken ct) =>
 {
-    var p = await CodeforcesScrape.ScrapeAsync(body.Query ?? "", ct);
+    var p = await CodeforcesScrape.ScrapeAsync(body.Query ?? "", ct, data);
     var preview = System.Text.Json.Nodes.JsonNode.Parse(Json.Write(p))!; preview["packageFormat"] = "cf";
     return Results.Content(preview.ToJsonString(Json.Options), "application/json; charset=utf-8");
 });

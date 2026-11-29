@@ -461,6 +461,7 @@ try
                     string line=head.Split('\r')[0];
                     byte[] body;
                     string contentType="application/json";
+                    string statusLine="HTTP/1.1 200 OK"; string extraHeaders="";
                     if(line.Contains("/contest.standings"))
                         body=Encoding.UTF8.GetBytes("{\"status\":\"OK\",\"result\":{\"problems\":[{\"index\":\"A\",\"rating\":900},{\"index\":\"B\",\"rating\":1500}]}}");
                     else if(line.Contains("/user.info"))
@@ -468,6 +469,24 @@ try
                         string query=line.Split(' ')[1].Split("?handles=")[^1].Split('&')[0];
                         var names=Uri.UnescapeDataString(query).Split(';',StringSplitOptions.RemoveEmptyEntries);
                         body=Encoding.UTF8.GetBytes("{\"status\":\"OK\",\"result\":["+string.Join(",",names.Select(h=>"{\"handle\":\""+h+"\",\"rating\":"+cfRating+",\"rank\":\"specialist\",\"firstName\":null,\"lastName\":\""+cfLastName+"\"}"))+"]}");
+                    }
+                    else if(line.Contains("/contest/9999/problem/B"))
+                    {
+                        // 302 重定向到 fixture 题目页：验证 curl -L 跟随（历史上 curl 不跟随导致真站 302 抓取失败）。
+                        statusLine="HTTP/1.1 302 Found"; extraHeaders="Location: /contest/2280/problem/B\r\n";
+                        body=Encoding.UTF8.GetBytes("");
+                    }
+                    else if(line.Contains("/contest/2000/problem/B"))
+                    {
+                        // 200 状态的「挑战页」：有页面内容但解析不出题面——驱动 ScrapeAsync 的解析失败补试回退。
+                        contentType="text/html; charset=utf-8";
+                        body=Encoding.UTF8.GetBytes("<html><head><title>Codeforces</title></head><body class=\"js-challenge\">Just a moment</body></html>");
+                    }
+                    else if(line.Contains("/contest/403/problem/B"))
+                    {
+                        // 403 反爬：curl 直接失败，用于驱动 web-scraper 回退层用例。
+                        statusLine="HTTP/1.1 403 Forbidden";
+                        body=Encoding.UTF8.GetBytes("");
                     }
                     else if(line.Contains("/contest/9007/problem/A"))
                     {
@@ -480,7 +499,7 @@ try
                         body=Encoding.UTF8.GetBytes(File.ReadAllText(Path.Combine(root,"tests","fixtures","cf-problem.html")));
                     }
                     else body=Encoding.UTF8.GetBytes("{}");
-                    await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: "+contentType+"\r\nContent-Length: "+body.Length+"\r\nConnection: close\r\n\r\n"),cfCts.Token);
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(statusLine+"\r\nContent-Type: "+contentType+"\r\n"+extraHeaders+"Content-Length: "+body.Length+"\r\nConnection: close\r\n\r\n"),cfCts.Token);
                     await stream.WriteAsync(body,cfCts.Token);
                 }
             }
@@ -584,6 +603,46 @@ try
         Assert(interactiveScraped.Tests.Count==0&&interactiveScraped.Mode==JudgeMode.Standard,"interactive scrape imports without batch tests as a standard draft");
         Assert(interactiveScraped.Statement.Contains("## 样例交互")&&interactiveScraped.Statement.Contains("? 1"),"interactive scrape embeds the interaction log into the statement");
         Assert(interactiveScraped.Limits.CpuMs==2000&&interactiveScraped.Limits.MemoryMiB==512,"interactive fixture limits are parsed");
+        // —— curl -L 跟随重定向（302 → fixture 题目页） ——
+        CodeforcesScrape.ResetThrottle();
+        var redirectScraped=await CodeforcesScrape.ScrapeAsync("9999B");
+        Assert(redirectScraped.Title=="Secret String Patterns（CF9999B）","curl -L follows the stub 302 redirect: content from the fixture, label from the query");
+        // —— 403 未配置回退：维持原错误路径 ——
+        CodeforcesScrape.ResetThrottle();
+        bool forbidden403=false; string forbiddenMessage="";
+        try { await CodeforcesScrape.ScrapeAsync("403B"); } catch(InvalidDataException ex) { forbidden403=true; forbiddenMessage=ex.Message; }
+        Assert(forbidden403&&forbiddenMessage.Contains("403"),"403 without a fallback keeps the plain curl error path");
+        // —— 200 状态挑战页：未配置回退时报「页面里没有找到题目内容」 ——
+        CodeforcesScrape.ResetThrottle();
+        bool challengeRejected=false;
+        try { await CodeforcesScrape.ScrapeAsync("2000B"); } catch(InvalidDataException ex) { challengeRejected=ex.Message.Contains("页面里没有找到题目内容"); }
+        Assert(challengeRejected,"a 200-status challenge page fails parsing without a fallback");
+        // —— web-scraper 回退层：罐头 .bat 桩（忽略参数、输出固定 JSON） ——
+        string fixtureHtml=File.ReadAllText(Path.Combine(root,"tests","fixtures","cf-problem.html"));
+        string scraperDir=Path.Combine(evidence,"scraper-stub"); Directory.CreateDirectory(scraperDir);
+        string okJson=Path.Combine(scraperDir,"ok.json");
+        File.WriteAllText(okJson,Json.Write(new{success=true,status=200,html=fixtureHtml,finalUrl="",error=""}));
+        string okBat=Path.Combine(scraperDir,"scraper-ok.bat");
+        // %~dp0 运行时展开为 bat 所在目录：bat 内容保持纯 ASCII（cmd 按 GBK 读 bat，字面中文路径会乱码）。
+        File.WriteAllText(okBat,"@echo off\r\ntype \"%~dp0ok.json\"\r\n");
+        string failJson=Path.Combine(scraperDir,"fail.json");
+        File.WriteAllText(failJson,Json.Write(new{success=false,status=403,html="",finalUrl="",error="安全校验拒绝（罐头失败响应）"}));
+        string failBat=Path.Combine(scraperDir,"scraper-fail.bat");
+        File.WriteAllText(failBat,"@echo off\r\ntype \"%~dp0fail.json\"\r\n");
+        Environment.SetEnvironmentVariable("ACM_SCRAPER",okBat);
+        CodeforcesScrape.ResetThrottle();
+        // 200 挑战页：curl「成功」但解析不出题面 → 解析失败补试回退后恢复。
+        var challengeScraped=await CodeforcesScrape.ScrapeAsync("2000B", default, evidence);
+        Assert(challengeScraped.Title=="Secret String Patterns（CF2000B）","the fallback retries a 200-status challenge page that fails parsing");
+        CodeforcesScrape.ResetThrottle();
+        var fallbackScraped=await CodeforcesScrape.ScrapeAsync("403B", default, evidence);
+        Assert(fallbackScraped.Title=="Secret String Patterns（CF403B）","the web-scraper fallback recovers a 403 page from the canned stub: content from the fixture, label from the query");
+        Environment.SetEnvironmentVariable("ACM_SCRAPER",failBat);
+        CodeforcesScrape.ResetThrottle();
+        bool mergedError=false; string mergedMessage="";
+        try { await CodeforcesScrape.ScrapeAsync("403B", default, evidence); } catch(InvalidDataException ex) { mergedError=true; mergedMessage=ex.Message; }
+        Assert(mergedError&&mergedMessage.Contains("403")&&mergedMessage.Contains("回退失败"),"fallback failure merges the curl and scraper errors");
+        Environment.SetEnvironmentVariable("ACM_SCRAPER",null);
     }
     using(var anonScrape=new HttpRequestMessage(HttpMethod.Post,"http://127.0.0.1:27125/api/packages/codeforces"){Content=new StringContent(Json.Write(new{query="2280B"}),Encoding.UTF8,"application/json")})
     {

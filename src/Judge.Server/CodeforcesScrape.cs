@@ -35,7 +35,7 @@ public static class CodeforcesScrape
         }
     }
 
-    public static async Task<Problem> ScrapeAsync(string query, CancellationToken ct = default)
+    public static async Task<Problem> ScrapeAsync(string query, CancellationToken ct = default, string? dataDir = null)
     {
         var (contestId, letter) = ParseQuery(query);
         lock (ThrottleGate)
@@ -46,8 +46,20 @@ public static class CodeforcesScrape
             _lastRequestUtc = now;
         }
         var url = $"{PageBase}/contest/{contestId}/problem/{letter}";
-        var html = await FetchPageAsync(url, ct);
-        var parsed = ParsePage(html) ?? throw new InvalidDataException("页面里没有找到题目内容，请确认是 contest/problem 题目页");
+        var (html, fallbackUsed) = await FetchPageAsync(url, dataDir, ct);
+        var parsed = ParsePage(html);
+        // curl 拿到 200 状态的「非题面页」（如 CF 挑战页/反爬页）时 ParsePage 会失败——这也是回退该管的场景：
+        // 未用过回退且已配置时补试一次，仍解析不出才报错。
+        if (parsed == null && !fallbackUsed)
+        {
+            var launcher = dataDir == null ? null : ResolveScraperLauncher(dataDir);
+            if (launcher != null)
+            {
+                var outcome = await RunWebScraperAsync(launcher, url[PageBase.Length..], dataDir!, ct);
+                if (outcome.Success && outcome.Html.Trim().Length > 0) parsed = ParsePage(outcome.Html);
+            }
+        }
+        if (parsed == null) throw new InvalidDataException("页面里没有找到题目内容，请确认是 contest/problem 题目页");
         if (!parsed.interactive && parsed.samples.Count == 0) throw new InvalidDataException("页面上没有找到官方样例");
         // 交互题的官方样例是交互记录（问句-应答交错），无法转成批量测试点：不生成测试，交给出题人自配交互器与数据。
         var tests = parsed.interactive
@@ -161,28 +173,139 @@ public static class CodeforcesScrape
     }
 
     private const string StatusMarker = "__CF_STATUS__";
-    private static async Task<string> FetchPageAsync(string url, CancellationToken ct)
+    // 返回 (页面 HTML, 是否已用过回退)：调用方在「HTML 解析不出题面」时对未用过回退的路径补试一次。
+    private static async Task<(string Html, bool FallbackUsed)> FetchPageAsync(string url, string? dataDir, CancellationToken ct)
     {
         using var curl = new System.Diagnostics.Process();
         curl.StartInfo = new System.Diagnostics.ProcessStartInfo("curl") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true, StandardOutputEncoding = Encoding.UTF8 };
-        foreach (var arg in new[] { "-sS", "--max-time", "30", "-A", UserAgent, "-w", "\n" + StatusMarker + "%{http_code}", url })
+        foreach (var arg in new[] { "-sS", "-L", "--max-time", "30", "-A", UserAgent, "-w", "\n" + StatusMarker + "%{http_code}", url })
             curl.StartInfo.ArgumentList.Add(arg);
         curl.Start();
         using var cancel = ct.Register(() => { try { curl.Kill(entireProcessTree: true); } catch { } });
         var bodyTask = curl.StandardOutput.ReadToEndAsync(ct);
         await curl.WaitForExitAsync(ct);
-        var body = await bodyTask;
+                var body = await bodyTask;
+        string curlError;
         if (curl.ExitCode != 0)
         {
             var stderr = await curl.StandardError.ReadToEndAsync(ct);
-            throw new InvalidDataException($"curl 抓取失败（退出码 {curl.ExitCode}）：{stderr.Trim()}");
+            curlError = $"curl 抓取失败（退出码 {curl.ExitCode}）：{stderr.Trim()}";
         }
-        var statusAt = body.LastIndexOf(StatusMarker, StringComparison.Ordinal);
-        if (statusAt < 0) throw new InvalidDataException("curl 输出格式异常，无法确认 HTTP 状态");
-        var status = body[(statusAt + StatusMarker.Length)..].Trim();
-        if (status != "200") throw new InvalidDataException($"Codeforces 返回 HTTP {status}，题目页抓取失败");
-        return body[..statusAt];
+        else
+        {
+            var statusAt = body.LastIndexOf(StatusMarker, StringComparison.Ordinal);
+            if (statusAt < 0) { curlError = "curl 输出格式异常，无法确认 HTTP 状态"; }
+            else
+            {
+                var status = body[(statusAt + StatusMarker.Length)..].Trim();
+                if (status == "200") return (body[..statusAt], false);
+                curlError = $"Codeforces 返回 HTTP {status}，题目页抓取失败";
+                body = body[..statusAt];
+            }
+        }
+        // —— 第二梯队：web-scraper 可选回退（操作员配置 ACM_SCRAPER / settings cfScraper 才启用；
+        // 未配置时维持原错误路径，行为与历史完全一致）。本地 127.0.0.1 测试桩必须留在 curl 路径：
+        // web-scraper 内置 SSRF 防护拒绝环回地址，无法访问打桩基址。 ——
+        var launcher = ResolveScraperLauncher(dataDir);
+        // dataDir 为空（无数据目录承载 runner 脚本）时同样跳过回退，维持原错误路径。
+        if (dataDir == null || launcher == null) throw new InvalidDataException(curlError);
+        try
+        {
+            // 只把「路径段」传给回退（url[基址长度..]，形如 /contest/1234/problem/A）——完整 URL 由回退方法
+            // 在严格正则复验后本地构造，调用方的 url 参数不进入子进程参数。
+            var outcome = await RunWebScraperAsync(launcher, url[PageBase.Length..], dataDir!, ct);
+            if (outcome.Success && outcome.Html.Trim().Length > 0) return (outcome.Html, true);
+            throw new InvalidDataException(curlError + "；web-scraper 回退失败：" + (outcome.Error.Length > 0 ? outcome.Error : "未返回页面内容"));
+        }
+        catch (InvalidDataException) { throw; }
+        catch (Exception ex)
+        {
+            throw new InvalidDataException(curlError + "；web-scraper 回退异常：" + ex.Message);
+        }
     }
+
+    // 回退启动器解析：settings.json cfScraper（经 dataDir 读）或 env ACM_SCRAPER；空 = 回退关闭。
+    // 与 ACM_CF_PAGE 同一操作员信任模型：admin 配置，非普通用户输入。
+    public static string? ResolveScraperLauncher(string? dataDir)
+    {
+        if (Environment.GetEnvironmentVariable("ACM_SCRAPER") is { Length: > 0 } fromEnv) return fromEnv.Trim();
+        if (dataDir == null) return null;
+        var path = Path.Combine(dataDir, "settings.json");
+        if (!File.Exists(path)) return null;
+        try
+        {
+            var settings = Json.Read<Dictionary<string, string>>(File.ReadAllText(path));
+            return settings.TryGetValue("cfScraper", out var value) && value.Trim().Length > 0 ? value.Trim() : null;
+        }
+        catch { return null; }
+    }
+
+    // web-scraper runner 输出（camelCase；Json.Read 的 Web 默认大小写不敏感直接映射）。
+    public sealed record ScraperOutcome(bool Success, int Status, string Html, string FinalUrl, string Error);
+
+    // 串行闸：回退可能拉起 Chromium（重资源），并发抓题时排队执行。
+    private static readonly System.Threading.SemaphoreSlim ScraperGate = new(1, 1);
+
+    private static async Task<ScraperOutcome> RunWebScraperAsync(string launcher, string pagePath, string dataDir, CancellationToken ct)
+    {
+        // 污点链在本地切断：pagePath 必须严格匹配「/contest/数字/problem/字母」白名单正则（与 ParseQuery 同口径），
+        // 目标 URL 由本方法用操作员配置基址 + 已复验路径在本地拼出——任何自由文本都进不了子进程参数。
+        // launcher 拒绝空白与 shell 元字符，杜绝借配置注入额外参数。
+        if (!Regex.IsMatch(pagePath, @"^/contest/\d{1,6}/problem/[A-Za-z]\d?$")) throw new InvalidDataException("回退抓取路径无效");
+        if (launcher.Any(char.IsWhiteSpace) || launcher.Any(c => "\"';|&<>".Contains(c))) throw new InvalidDataException("回退启动器配置无效：不能包含空白或 shell 元字符");
+        var targetUrl = PageBase + pagePath;
+        // runner 脚本首次使用时写到数据目录（self-contained；随服务器数据一起部署）。
+        var runnerPath = Path.Combine(dataDir, "web-scraper-runner.py");
+        if (!File.Exists(runnerPath)) await File.WriteAllTextAsync(runnerPath, RunnerScript, new UTF8Encoding(false), ct);
+        await ScraperGate.WaitAsync(ct);
+        try
+        {
+            // UseShellExecute=false + ArgumentList（无 shell 解析，与上方 curl 子进程同一模式）。
+            var psi = new System.Diagnostics.ProcessStartInfo(launcher) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true, StandardOutputEncoding = Encoding.UTF8 };
+            foreach (var arg in new[] { runnerPath, targetUrl })
+                psi.ArgumentList.Add(arg);
+            using var process = System.Diagnostics.Process.Start(psi) ?? throw new InvalidDataException($"无法启动回退抓取器「{launcher}」");
+            using var cancel = ct.Register(() => { try { process.Kill(entireProcessTree: true); } catch { } });
+            var outTask = process.StandardOutput.ReadToEndAsync(ct);
+            var errTask = process.StandardError.ReadToEndAsync(ct);
+            await process.WaitForExitAsync(ct);
+            var stdout = await outTask;
+            var stderr = (await errTask).Trim();
+            if (process.ExitCode != 0)
+                throw new InvalidDataException($"回退抓取器退出码 {process.ExitCode}" + (stderr.Length > 0 ? "：" + stderr[..Math.Min(stderr.Length, 200)] : "") + (stderr.Contains("ModuleNotFoundError") ? "（请先 pip install web_scraper）" : ""));
+            var line = stdout.Trim();
+            var start = line.IndexOf('{');
+            if (start < 0) throw new InvalidDataException("回退抓取器未输出 JSON" + (stderr.Length > 0 ? "：" + stderr[..Math.Min(stderr.Length, 200)] : ""));
+            return Json.Read<ScraperOutcome>(line[start..]);
+        }
+        finally { ScraperGate.Release(); }
+    }
+
+    // web-scraper 单页抓取 runner：结果输出一行 JSON（ensure_ascii=False + GBK 控制台防护）。
+    private const string RunnerScript = """
+import sys, json
+sys.stdout.reconfigure(errors="replace")
+try:
+    from web_scraper import scrape
+except ImportError:
+    print(json.dumps({"success": False, "status": 0, "html": "", "finalUrl": "", "error": "web_scraper 未安装：请先 py -m pip install web_scraper"}))
+    raise SystemExit(0)
+
+def main():
+    if len(sys.argv) < 2:
+        print(json.dumps({"success": False, "status": 0, "html": "", "finalUrl": "", "error": "缺少 URL 参数"}))
+        return
+    try:
+        r = scrape(sys.argv[1], timeout=30, render_timeout=45, max_retries=2)
+        out = {"success": bool(r.success), "status": int(r.status_code or 0), "html": r.html or "",
+               "finalUrl": r.final_url or "", "error": (r.error or "")[:300]}
+    except Exception as e:
+        out = {"success": False, "status": 0, "html": "", "finalUrl": "", "error": f"{type(e).__name__}: {e}"[:300]}
+    print(json.dumps(out, ensure_ascii=False))
+
+if __name__ == "__main__":
+    main()
+""";
 
     private static string BuildStatement(ParsedPage page, string contestId, string letter, int cpuMs, int memoryMiB)
     {

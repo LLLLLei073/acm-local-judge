@@ -1,6 +1,6 @@
 # ACM Local Judge
 
-训练台与出题工作台正在进行整体重构：训练概览、账号隔离草稿、共享运行证据、自动断线恢复、数据配对预览、通信时序图和 AI 建议预览已实现。使用说明见 [工作台指南](docs/workbench-guide.md)，逐功能改造与验收进度见 [重构计划](docs/plans/2026-10-20-workbench-refactor.md)。
+训练台与出题工作台正在进行整体重构：训练概览、账号隔离草稿、共享运行证据、自动断线恢复、数据配对预览、通信时序图和 AI 建议预览已实现。使用说明见 [工作台指南](docs/workbench-guide.md)，逐功能改造与验收进度见 [重构计划](docs/plans/2026-10-20-workbench-refactor.md)。与 [回解](https://github.com/LLLLLei073/contest-review) 的本地联动（每日计划自动抓取 + AC 回写）见 [回解联动](docs/review-bridge.md)。
 
 跨平台 C++23 测评工作台：Windows 本机开箱即用，可部署到 Linux 服务器（见 [部署指南](docs/deploy.md)）。Vue 3 + Monaco 前端，ASP.NET Core 10 后端，独立 Worker，SQLite 持久化。
 

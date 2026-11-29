@@ -133,7 +133,7 @@ public static class ServerSettings
         return int.TryParse(raw, out var parsed) && parsed >= 0 ? parsed : 0;
     }
 
-    public static void Save(string data, string compiler, int parallelism, string? siteTitle = null, bool? personalMode = null, string? reviewBridgeUrl = null, bool? reviewBridgeAutoComplete = null)
+    public static void Save(string data, string compiler, int parallelism, string? siteTitle = null, bool? personalMode = null, string? reviewBridgeUrl = null, bool? reviewBridgeAutoComplete = null, string? cfScraper = null)
     {
         // Merge: settings.json also holds token/allowedHosts/rateLimit, which must survive a save.
         var values = new List<KeyValuePair<string, string>> { new("compiler", compiler), new("parallelism", parallelism.ToString()) };
@@ -147,6 +147,22 @@ public static class ServerSettings
             values.Add(new("reviewBridgeUrl", url));
         }
         if (reviewBridgeAutoComplete.HasValue) values.Add(new("reviewBridgeAutoComplete", reviewBridgeAutoComplete.Value ? "true" : "false"));
+        // CF 抓取回退启动器（如 py）：空 = 关闭 web-scraper 第二梯队。
+        if (cfScraper != null)
+        {
+            var launcher = cfScraper.Trim();
+            if (launcher.Any(char.IsWhiteSpace) || launcher.Any(c => "\"';|&<>".Contains(c)))
+                throw new InvalidDataException("回退启动器必须是单个可执行名或绝对路径（不含空白与 shell 元字符）");
+            values.Add(new("cfScraper", launcher));
+        }
         Merge(data, values.ToArray());
+    }
+
+    // CF 抓取回退启动器：settings 键 cfScraper，env ACM_SCRAPER 优先；空 = 回退关闭。
+    public static string CfScraper(string data)
+    {
+        var settings = Read(data);
+        var raw = settings.TryGetValue("cfScraper", out var value) ? value.Trim() : Environment.GetEnvironmentVariable("ACM_SCRAPER") ?? "";
+        return raw;
     }
 }

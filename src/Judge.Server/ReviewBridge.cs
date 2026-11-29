@@ -48,13 +48,13 @@ public static class ReviewBridge
     }
 
     // 逐题抓取可能撞上 CF 抓取节流（3s/题）：等待一个间隔后重试一次，再失败才记 skipped。
-    private static async Task<Problem> ScrapeWithRetryAsync(string key, CancellationToken ct)
+    private static async Task<Problem> ScrapeWithRetryAsync(Store store, string key, CancellationToken ct)
     {
-        try { return await CodeforcesScrape.ScrapeAsync(key, ct); }
+        try { return await CodeforcesScrape.ScrapeAsync(key, ct, store.Data); }
         catch (InvalidDataException ex) when (ex.Message.Contains("太频繁"))
         {
             await Task.Delay(3300, ct);
-            return await CodeforcesScrape.ScrapeAsync(key, ct);
+            return await CodeforcesScrape.ScrapeAsync(key, ct, store.Data);
         }
     }
 
@@ -106,7 +106,7 @@ public static class ReviewBridge
             try
             {
                 // 回解 key 是 contestId:index（1234:A），抓题解析器只认简写（1234A）——转换后复用现有抓题管线。
-                var p = await ScrapeWithRetryAsync(key.Replace(":", ""), ct);
+                var p = await ScrapeWithRetryAsync(store, key.Replace(":", ""), ct);
                 p.Tags = [tag];
                 p.Published = true;
                 store.Save(p, true);
