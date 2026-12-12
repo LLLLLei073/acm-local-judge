@@ -21,6 +21,8 @@ public record ReviewItem
     public DateTimeOffset? LastReviewedAt { get; set; }
     // 最近一次复习结果：AC / WA；null = 从未登记（只到期未复习）。
     public string? LastResult { get; set; }
+    // 错因标注（多选，白名单 ReviewAuto.ErrorReasons）：入本/登记复习时可记，弱项分析按错因聚合分布。
+    public List<string> Reasons { get; set; } = [];
     // 到期提醒的幂等标记：今天（UTC）提醒过就不再发（站内信 type=review）。
     public DateTimeOffset? LastNotifiedAt { get; set; }
     // 复习历史（最新在前，上限 30 条）：手动登记与读路径自动推进共用。
@@ -38,6 +40,18 @@ public static class ReviewSchedule
 
 public static class ReviewAuto
 {
+    // 错因白名单：前端 chips 与服务端校验共用；统计（reasonCounts）按这些口径聚合。
+    public static readonly string[] ErrorReasons = ["看错题意", "贪快没想清", "算法不会", "实现bug", "边界没卡", "其他"];
+
+    // 清洗多选错因：去空白、去重、只留白名单内的值；非法值直接拒绝（防脏数据进统计）。
+    public static List<string> CleanReasons(IEnumerable<string>? reasons)
+    {
+        var cleaned = (reasons ?? []).Select(r => r.Trim()).Where(r => r.Length > 0).Distinct().ToList();
+        if (cleaned.Any(r => !ErrorReasons.Contains(r))) throw new InvalidDataException("错因标注包含未定义的选项");
+        if (cleaned.Count > ErrorReasons.Length) throw new InvalidDataException("错因标注数量超出上限");
+        return cleaned;
+    }
+
     public static bool IsActive(ReviewItem item) => item.Status != "mastered";
 
     // 幂等同步：active 条目在 LastReviewedAt 之后出现新 AC → 推进阶段；今日到期且今天未提醒 → 发站内信。

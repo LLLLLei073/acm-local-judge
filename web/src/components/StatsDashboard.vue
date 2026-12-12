@@ -2,9 +2,12 @@
 // 个人统计面板：自拉 /api/training（支持 ?days 时间窗口）——难度/判定分布、月度节奏、年热力图、
 // AC 成长曲线、周目标进度、技能树分组覆盖与 XP 等级。OjPage 的 training 副本仍供技能树/推荐使用。
 import { computed, onMounted, ref, watch } from 'vue';
-import { Activity, BarChart3, Flame, RefreshCw, Target, TrendingUp } from 'lucide-vue-next';
+import { Activity, BarChart3, Flame, RefreshCw, Sparkles, Target, TrendingUp } from 'lucide-vue-next';
+import { marked } from 'marked';
+import DOMPurify from 'dompurify';
 import { api } from '../client';
-import { ratingColor, statusLabel, type ProblemSummary, type TrainingData } from '../types';
+import { completeText } from '../ai';
+import { ratingColor, statusLabel, type ProblemSummary, type ReviewData, type TrainingData } from '../types';
 import { curvePoints, heatmapColumns, xpLevel } from '../domain/stats';
 import { nodeStats, skillGroups } from '../domain/skillTree';
 const props = defineProps<{ problems: ProblemSummary[]; solvedIds: string[]; name: string }>();
@@ -50,14 +53,43 @@ const groupCoverage = computed(() => {
   return skillGroups.map(g => ({ name: g.name, icon: g.icon, color: g.color, lit: g.nodes.filter(n => (stats.get(n.id)?.solved ?? 0) > 0).length, total: g.nodes.length }));
 });
 const rangeLabel = computed(() => range.value === 'all' ? '全部时间' : `最近 ${range.value} 天`);
+// —— AI 周报：聚合本周训练 + 错题本数据 → AI 点评 → 存进笔记（weekly- 伪题目，错题本笔记页可回看） ——
+const weeklyBusy = ref(false), weeklyText = ref('');
+const renderedWeekly = computed(() => DOMPurify.sanitize(marked.parse(weeklyText.value) as string));
+async function generateWeeklyReport() {
+  weeklyBusy.value = true; weeklyText.value = 'AI 教练点评生成中…';
+  try {
+    const review = await api<ReviewData>('/review');
+    const d = data.value;
+    const week = d?.weekly?.[0];
+    const facts = [
+      `本周（${week?.weekStart ?? '本周'}）去重 AC：${week?.accepted ?? 0} 道，周目标 ${d?.goal?.target ?? 0} 道`,
+      `累计：已解决 ${d?.solvedProblemIds.length ?? 0} · 提交 ${d?.submissionCount ?? 0} · 连击 ${d?.streak ?? 0} 天（最长 ${d?.longestStreak ?? 0}）`,
+      `错题本：在学 ${review.stats.activeCount} · 已掌握 ${review.stats.masteredCount} · 总复习 ${review.stats.totalReviews} 次`,
+      `间隔阶段分布：${review.stats.stageCounts.join(' / ')}`,
+      review.stats.reasonCounts && Object.keys(review.stats.reasonCounts).length ? `错因分布：${Object.entries(review.stats.reasonCounts).map(([k, v]) => `${k}×${v}`).join('、')}` : '暂无错因标注',
+      `难度分布（未评级/<1200/1200-1599/1600-1899/1900-2399/2400+）：${(d?.difficultyBuckets ?? []).join(' / ')}`,
+    ].join('\n');
+    const markdown = await completeText(0.4,
+      '你是算法竞赛私人教练。根据学员本周训练数据写一篇简短周报：先用 2-3 句点评整体状态与节奏，再给出 2-3 条下周具体可执行的建议（结合错因与难度分布，不空谈）。用简体中文，Markdown 输出，总长不超过 300 字，不要复述原始数据。',
+      facts);
+    await api('/notes', { method: 'POST', body: JSON.stringify({ problemId: 'weekly-' + new Date().toISOString().slice(0, 10), body: markdown }) });
+    weeklyText.value = markdown;
+  } catch (e) { weeklyText.value = ''; error.value = e instanceof Error ? e.message : String(e); } finally { weeklyBusy.value = false; }
+}
 </script>
 
 <template>
   <div class="stats-dashboard">
     <div class="page-heading"><div><div class="eyebrow">TRAINING STATS</div><h1>训练统计</h1><p class="muted">{{ name }}的做题全景：难度分布、判定构成、月度节奏、成长曲线与连续投入。</p></div><div class="heading-actions">
       <div class="panel-tabs range-tabs"><button v-for="r in ['all', '30', '90', '365'] as const" :key="r" :class="{active: range === r}" @click="range = r">{{ r === 'all' ? '全部' : r + ' 天' }}</button></div>
+      <button class="button secondary" :disabled="weeklyBusy" title="用 AI 点评本周训练并生成周报（存入笔记）" @click="generateWeeklyReport"><Sparkles :size="15" />AI 周报</button>
       <button class="button secondary" :disabled="busy" @click="load"><RefreshCw :size="15" />刷新</button>
     </div></div>
+    <section v-if="weeklyText" class="work-panel stats-wide"><div class="section-toolbar"><h3><Sparkles :size="15" /> {{ weeklyBusy ? '周报生成中…' : '本周周报' }}</h3></div>
+      <article v-if="weeklyText && !weeklyBusy" class="markdown" v-html="renderedWeekly"></article>
+      <p v-else class="muted">{{ weeklyText }}</p>
+    </section>
     <div v-if="error" class="alert" role="alert">{{ error }}</div>
     <div class="stats-cards">
       <div class="work-panel stat-card"><Target :size="17" /><b>{{ data?.solvedProblemIds.length ?? 0 }}</b><span>已解决题目</span></div>

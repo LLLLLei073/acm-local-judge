@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, onBeforeUnmount, ref, watch } from 'vue';
-import { Search, ChevronRight, ChevronLeft, Code2, BookOpen, History, Check, X, Terminal, ArrowUpRight, RefreshCw, Play, Square, Upload, Layers, AlertCircle, ChevronDown, Trophy, Filter, Medal, Settings, LogOut, Clock, Copy, BarChart3, Users, MessageSquare, Send, Download, CalendarDays, Bell, GraduationCap, NotebookPen, Sparkles, Bot, ListChecks, Plus, Link2 } from 'lucide-vue-next';
+import { Search, ChevronRight, ChevronLeft, Code2, BookOpen, History, Check, X, Terminal, ArrowUpRight, RefreshCw, Play, Square, Upload, Layers, AlertCircle, ChevronDown, Trophy, Filter, Medal, Settings, LogOut, Clock, Copy, BarChart3, Users, MessageSquare, Send, Download, CalendarDays, Bell, GraduationCap, NotebookPen, Sparkles, Bot, ListChecks, Plus, Link2, Timer, GitCompare, Globe } from 'lucide-vue-next';
 import { skillNodeByTag } from './domain/skillTree';
 import { CodeEditor as AsyncCodeEditor } from './components/AsyncEditor';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { normalizeMathDelimiters } from './domain/mathText';
 import { appendRecap } from './domain/aiTutor';
-import { aiReady, loadAiConfig, saveAiConfig, fetchModels, testConnection, type AiConfig } from './ai';
+import { bruteAssessment } from './domain/judge-tools';
+import { aiReady, completeText, loadAiConfig, saveAiConfig, fetchModels, testConnection, type AiConfig } from './ai';
 import { api, currentUser, needsAuth, needsToken, loadMe, loadFeatures, features, registerUser, userLogin, userLogout, myHonors, myWarnings } from './client';
-import { modes, modeInfo, statusLabel, active, blankProblem, cfRankColor, ratingColor, phaseLabel, siteTier, type Problem, type ProblemSummary, type Submission, type Result, type UserInfo, type LeaderboardEntry, type SiteLeaderboardEntry, type ContestInfo, type ContestDetail, type StandingsData, type StandingsCell, type ClarificationView, type ClarificationCommentView, type ContestKind, type UserHonorRow, type NotificationItem, type ReviewData, type ReviewItemView, type NoteView, type ListInfo } from './types';
+import { modes, modeInfo, statusLabel, active, blankProblem, cfRankColor, ratingColor, phaseLabel, siteTier, type Problem, type ProblemSummary, type Submission, type Result, type UserInfo, type LeaderboardEntry, type SiteLeaderboardEntry, type ContestInfo, type ContestDetail, type StandingsData, type StandingsCell, type ClarificationView, type ClarificationCommentView, type ContestKind, type UserHonorRow, type NotificationItem, type ReviewData, type ReviewItemView, type NoteView, type ListInfo, type MockInfo, type MockSummary, type CfHistoryData, type CfContestPreview, type CfContestPreviewProblem } from './types';
 import { kindLabel } from './types';
 import JudgeResult from './components/JudgeResult.vue';
 import CaseInspector from './components/CaseInspector.vue';
@@ -44,7 +45,7 @@ const snapshotSource = ref(''), showSnapshot = ref(false), canViewSource = ref(f
 const training = ref<TrainingData>();
 const sortBy = ref('default'), contestPhase = ref('all'), leaderboardSearch = ref('');
 const draftSaved = ref('尚未编辑');
-const nav = ref<'set' | 'contests' | 'history' | 'leaderboard' | 'activity' | 'skills' | 'stats' | 'review' | 'lists'>('set');
+const nav = ref<'set' | 'contests' | 'history' | 'leaderboard' | 'activity' | 'skills' | 'stats' | 'review' | 'lists' | 'mock'>('set');
 const contests = ref<ContestInfo[]>([]);
 const standings = ref<StandingsData>();
 // 滚榜：封榜赛结束后可从末位往上逐队揭晓排名变化（frozenRows 来自 standings 响应）。
@@ -149,6 +150,189 @@ async function createListAndAdd() {
     notice.value = '已创建题单「' + updated.title + '」并加入本题';
     listDraft.value = '';
   });
+}
+// —— 个人模拟赛（VP，赛后总结制）：选题组+定时长 → 计时考场 → 赛后总结（时间线/罚时） ——
+const mocks = ref<MockInfo[]>(), mockSummary = ref<MockSummary>();
+const mockCreating = ref(false), mockBusy = ref(false);
+const mockPicked = ref<string[]>([]), mockDuration = ref(120), mockTitle = ref('');
+const mockSearch = ref('');
+const mockCandidates = computed(() => problems.value.filter(p => (p.title + p.id).toLowerCase().includes(mockSearch.value.toLowerCase())).slice(0, 8));
+async function loadMocks() { mocks.value = await api<MockInfo[]>('/mock-contests').catch(() => []); }
+async function createMock() {
+  await perform(async () => {
+    if (!mockPicked.value.length) throw new Error('请先从题库挑选至少一道题');
+    await api('/mock-contests', { method: 'POST', body: JSON.stringify({ title: mockTitle.value.trim(), problemIds: mockPicked.value, durationMinutes: mockDuration.value }) });
+    notice.value = '模拟赛开始，计时已启动——加油！';
+    mockCreating.value = false; mockPicked.value = []; mockTitle.value = '';
+    await loadMocks(); await loadContests(); await loadList();
+  });
+}
+async function abandonMock(m: MockInfo) {
+  if (!confirm('放弃这场模拟赛？题目保留在题库，本场记录删除。')) return;
+  await perform(async () => { await api('/mock-contests/' + m.id, { method: 'DELETE' }); await loadMocks(); await loadContests(); });
+}
+// 赛后总结：打开排行榜（单行成绩）+ 拉逐题时间线。
+async function openMockSummary(m: MockInfo | { id: string }) {
+  await perform(async () => {
+    mockSummary.value = await api<MockSummary>('/mock-contests/' + m.id + '/summary');
+    await openStandings(m.id);
+  });
+}
+function backFromContestViews() {
+  contestHome.value = undefined; standings.value = undefined; mockSummary.value = undefined; discussionHome.value = undefined; selected.value = undefined;
+  nav.value = 'mock'; loadMocks();
+}
+// 模拟赛 AI 复盘：逐题判定时间线喂给 AI 教练，建议存成 mock- 伪题目笔记（错题本笔记页可回看）。
+const mockAiBusy = ref(false), mockAiText = ref('');
+const renderedMockAi = computed(() => DOMPurify.sanitize(marked.parse(normalizeMathDelimiters(mockAiText.value)) as string));
+async function generateMockReview() {
+  const ms = mockSummary.value;
+  if (!ms || mockAiBusy.value) return;
+  mockAiBusy.value = true; mockAiText.value = 'AI 教练复盘生成中…';
+  try {
+    const facts = [
+      `本场 ${ms.durationMinutes} 分钟，通过 ${ms.solved}/${ms.problemCount}，罚时 ${ms.penalty}。`,
+      ...ms.perProblem.map(p => p.accepted
+        ? `${p.label} ${p.title}（rating ${p.rating || '?'}）：第 ${p.acMinute} 分钟 AC，共 ${p.attempts} 次提交，判定序列 ${p.verdicts.join('→')}`
+        : p.attempts
+          ? `${p.label} ${p.title}（rating ${p.rating || '?'}）：未通过，${p.attempts} 次提交，判定序列 ${p.verdicts.join('→')}`
+          : `${p.label} ${p.title}（rating ${p.rating || '?'}）：未提交`),
+    ].join('\n');
+    const markdown = await completeText(0.4,
+      '你是算法竞赛教练。根据学员一场模拟赛的逐题判定时间线写复盘：先用 2-3 句总评开题节奏与策略（顺序选择、卡点处理），再给 2-3 条具体可执行的改进建议（结合卡题时长与错误类型，不空谈）。用简体中文 Markdown 输出，总长不超过 250 字，不要复述原始数据。',
+      facts);
+    await api('/notes', { method: 'POST', body: JSON.stringify({ problemId: 'mock-' + ms.id, body: markdown }) });
+    mockAiText.value = markdown;
+    notice.value = '复盘已生成，并存入笔记（错题本 · 笔记页可回看）';
+  } catch (e) { mockAiText.value = ''; error.value = e instanceof Error ? e.message : String(e); } finally { mockAiBusy.value = false; }
+}
+// —— CF 真赛一键 VP：拉官方题集（已入库/已刷自动标记），逐题导入后组装模拟赛立即开考 ——
+const vpOpen = ref(false), vpQuery = ref(''), vpPreview = ref<CfContestPreview>(), vpDuration = ref(120), vpIncludeSolved = ref(false);
+const vpImporting = ref(false), vpDone = ref(0), vpTotal = ref(0);
+const vpLog = ref<string[]>([]), vpPicked = ref<string[]>([]);
+async function fetchVpPreview() {
+  await perform(async () => {
+    const m = vpQuery.value.match(/(\d{3,7})/);
+    if (!m) throw new Error('请输入 CF 比赛 ID（如 2280）或比赛链接');
+    vpPreview.value = await api<CfContestPreview>('/cf-contests/' + m[1] + '/preview');
+    vpDuration.value = vpPreview.value.durationMinutes;
+    // 默认勾选「没刷过且不在题库」的题；已刷题默认排除（做过再 VP 会虚高），需要可勾上。
+    vpPicked.value = vpPreview.value.problems.filter(p => !p.inLibrary && !p.solved).map(p => p.key);
+    vpLog.value = [];
+  });
+}
+function toggleVpPick(key: string) { vpPicked.value = vpPicked.value.includes(key) ? vpPicked.value.filter(x => x !== key) : [...vpPicked.value, key]; }
+function vpIncludeSolvedToggle() {
+  const pv = vpPreview.value;
+  if (!pv) return;
+  vpPicked.value = pv.problems.filter(p => !p.inLibrary && (!p.solved || vpIncludeSolved.value)).map(p => p.key);
+}
+async function launchVp() {
+  const pv = vpPreview.value;
+  if (!pv || vpImporting.value) return;
+  const keys = vpPicked.value.filter(k => !pv.problems.find(p => p.key === k)?.inLibrary);
+  if (!keys.length) return;
+  vpImporting.value = true; vpDone.value = 0; vpTotal.value = keys.length; vpLog.value = [];
+  try {
+    const ids: string[] = [];
+    for (const key of keys) {
+      try {
+        const r = await api<{ status: string; problemId?: string }>('/cf-history/import', { method: 'POST', body: JSON.stringify({ key }) });
+        if (r.problemId && (r.status === 'imported' || r.status === 'exists')) { ids.push(r.problemId); vpLog.value.unshift(`${key} · ${r.status === 'imported' ? '已导入' : '题库已有'}`); }
+        else vpLog.value.unshift(`${key} · ${r.status === 'interactive' ? '交互题跳过' : r.status === 'unrated' ? '无评级跳过' : r.status}`);
+      } catch (e) { vpLog.value.unshift(`${key} · 失败：${e instanceof Error ? e.message : String(e)}`); }
+      vpDone.value++;
+      await loadList(); loadCfHistory();
+    }
+    if (!ids.length) { error.value = '没有题目成功入库，模拟赛未创建——可换一场比赛或稍后再试（CF 挑战日抓取会失败）。'; return; }
+    const mock = await api<MockInfo>('/mock-contests', { method: 'POST', body: JSON.stringify({ title: 'VP · ' + pv.name, problemIds: ids, durationMinutes: vpDuration.value }) });
+    notice.value = `VP 模拟赛已开赛：${pv.name}（${ids.length} 题 · ${vpDuration.value} 分钟）`;
+    vpOpen.value = false; vpPreview.value = undefined; vpPicked.value = [];
+    await loadMocks(); await loadContests();
+    await openContestHome(mock.id);
+  } finally { vpImporting.value = false; }
+}
+// 题单一键转模拟赛：整单题目进考场，时长按题量给默认值（每题约 45 分钟，收在 60–300）。
+function startMockFromList(l: { title: string; problemIds: string[] }) {
+  if (!l.problemIds.length) return;
+  mockPicked.value = [...l.problemIds];
+  mockTitle.value = l.title;
+  mockDuration.value = Math.min(300, Math.max(60, l.problemIds.length * 45));
+  selected.value = undefined; standings.value = undefined; contestHome.value = undefined; discussionHome.value = undefined; mockSummary.value = undefined;
+  nav.value = 'mock'; mockCreating.value = true;
+}
+// —— CF AC 历史导入（先清单后导入）：同步已刷清单防重复刷，勾选批量抓题入库 ——
+const cfHistoryOpen = ref(false), cfHistory = ref<CfHistoryData>(), cfBusy = ref(false), cfNotice = ref('');
+const cfImporting = ref(false), cfImportDone = ref(0), cfImportTotal = ref(0), cfImportLog = ref<string[]>([]);
+const cfPicked = ref<string[]>([]);
+async function openCfHistory() {
+  cfHistoryOpen.value = true; cfNotice.value = '';
+  cfHandleInput.value = me.value?.cfHandle || cfHandleInput.value;
+  await loadCfHistory();
+}
+async function loadCfHistory() {
+  await perform(async () => { cfHistory.value = await api<CfHistoryData>('/cf-history'); });
+}
+async function syncCfHistory() {
+  await perform(async () => {
+    const r = await api<{ count: number }>('/cf-history/sync', { method: 'POST', body: JSON.stringify({ handle: cfHandleInput.value.trim() }) });
+    cfNotice.value = `已同步 ${r.count} 道 CF 已刷题`;
+    await loadCfHistory();
+  });
+}
+const cfInLibrary = (key: string) => cfHistory.value?.libraryKeys.includes(key) ?? false;
+// 题库行「CF 已刷」徽章：题目 CF{key} tag 命中已刷清单即点亮（客户端 join，boot 时静默拉清单）。
+const cfSolvedTags = computed(() => new Set((cfHistory.value?.items ?? []).map(i => 'CF' + i.key)));
+const isCfSolved = (p: ProblemSummary) => (p.tags ?? []).some(t => cfSolvedTags.value.has(t));
+function toggleCfPick(key: string) { cfPicked.value = cfPicked.value.includes(key) ? cfPicked.value.filter(k => k !== key) : [...cfPicked.value, key]; }
+async function importPicked() {
+  const keys = cfPicked.value.filter(k => !cfInLibrary(k));
+  if (!keys.length) return;
+  cfImporting.value = true; cfImportDone.value = 0; cfImportTotal.value = keys.length; cfImportLog.value = [];
+  for (const key of keys) {
+    try {
+      const r = await api<{ status: string; title?: string }>('/cf-history/import', { method: 'POST', body: JSON.stringify({ key }) });
+      cfImportLog.value.unshift(`${key} · ${r.status === 'imported' ? '已导入' : r.status === 'exists' ? '题库已有' : r.status === 'interactive' ? '交互题跳过' : r.status === 'unrated' ? '无评级跳过' : r.status}`);
+    } catch (e) { cfImportLog.value.unshift(`${key} · 失败：${e instanceof Error ? e.message : String(e)}`); }
+    cfImportDone.value++;
+    await loadCfHistory(); await loadList();
+  }
+  cfImporting.value = false; cfPicked.value = [];
+  notice.value = `CF 历史导入完成：${cfImportTotal.value} 题已处理`;
+}
+// —— 对拍工作台：贴暴力程序对现有数据逐点运行，检验正解强度 ——
+const bruteSource = ref(''), bruteRows = ref<{ name: string; verdict: string; cpuMs: number }[]>(), bruteStopped = ref(false), bruteBusy = ref(false);
+const bruteEvidence = computed(() => bruteRows.value?.length ? bruteAssessment(bruteRows.value) : null);
+async function runBrute() {
+  if (!selected.value || !bruteSource.value.trim()) return;
+  await perform(async () => {
+    const r = await api<{ results: { name: string; verdict: string; cpuMs: number }[]; stopped: boolean }>('/problems/' + selected.value!.id + '/brute', { method: 'POST', body: JSON.stringify({ source: bruteSource.value }) });
+    bruteRows.value = r.results; bruteStopped.value = r.stopped;
+  });
+}
+// —— 个人数据备份：错题本/笔记/题单/CF 清单导出与恢复 ——
+async function exportBackup() {
+  await perform(async () => {
+    const data = await api<Record<string, unknown>>('/users/me/backup');
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' }));
+    const a = document.createElement('a'); a.href = url; a.download = `acm-backup-${new Date().toISOString().slice(0, 10)}.json`; a.click();
+    URL.revokeObjectURL(url);
+    notice.value = '备份已下载，请妥善保存';
+  });
+}
+async function importBackup(event: Event) {
+  const input = event.target as HTMLInputElement; const file = input.files?.[0];
+  try {
+    if (!file) return;
+    if (file.size > 20 * 1024 * 1024) throw new Error('备份文件超过 20 MiB');
+    const payload = JSON.parse(await file.text());
+    if (!confirm('恢复将合并备份中的错题本/笔记/题单（按 id 覆盖同 id 条目），继续？')) return;
+    await perform(async () => {
+      const r = await api<{ restored: { notes: number; reviewItems: number; lists: number; dailies: number } }>('/users/me/backup/restore', { method: 'POST', body: JSON.stringify(payload) });
+      notice.value = `恢复完成：笔记 ${r.restored.notes} · 错题 ${r.restored.reviewItems} · 题单 ${r.restored.lists}`;
+      await loadReview(); await loadList();
+    });
+  } catch (e) { error.value = e instanceof Error ? e.message : String(e); } finally { input.value = ''; }
 }
 // —— 回解联动：回解导入题的识别（CF{key} 标签）与手动回写兜底；复习调度权在回解 ——
 const bridgeTagOf = (p?: Problem | ProblemSummary | null) => (p?.tags ?? []).find(t => /^CF\d{1,6}:[A-Za-z]\d?$/.test(t));
@@ -380,7 +564,7 @@ async function copySample(text: string, key: string) {
 const booted = ref(false);
 async function boot() {
   try {
-    await Promise.all([loadList(), loadHistory(), loadContests(), loadLeaderboard(), loadMyHistory(), loadTraining(), loadMe(), loadNotifications(), loadReview(), api<typeof environment.value>('/environment').then(x => environment.value = x)]);
+    await Promise.all([loadList(), loadHistory(), loadContests(), loadLeaderboard(), loadMyHistory(), loadTraining(), loadMe(), loadNotifications(), loadReview(), api<typeof environment.value>('/environment').then(x => environment.value = x), api<CfHistoryData>('/cf-history').then(x => cfHistory.value = x).catch(() => {})]);
   } catch (e) {
     // 401 已由 api() 切到登录/令牌界面；其它错误必须浮出，不能吞掉。
     if (!needsAuth.value && !needsToken.value) error.value = '加载失败：' + (e instanceof Error ? e.message : String(e)) + '，请刷新重试';
@@ -500,13 +684,14 @@ function loadExample() { if (selected.value && confirm('用本题读写模板替
 let clock: ReturnType<typeof setInterval> | undefined, environmentClock: ReturnType<typeof setInterval> | undefined, notifClock: ReturnType<typeof setInterval> | undefined;
 // ESC 关最上层弹窗：数组顺序即优先级（后打开的弹窗由用户操作顺序决定，这里按常见层级兜底）。
 useModalAccessibility(
-  computed(()=>[showProfile.value,showSnapshot.value,currentCase.value,notifOpen.value,listPickerOpen.value,revealOpen.value].filter(Boolean).length),
+  computed(()=>[showProfile.value,showSnapshot.value,currentCase.value,notifOpen.value,listPickerOpen.value,cfHistoryOpen.value,revealOpen.value].filter(Boolean).length),
   () => {
     if (showProfile.value) showProfile.value = false;
     else if (showSnapshot.value) showSnapshot.value = false;
     else if (currentCase.value) expanded.value = undefined;
     else if (notifOpen.value) notifOpen.value = false;
     else if (listPickerOpen.value) listPickerOpen.value = false;
+    else if (cfHistoryOpen.value) cfHistoryOpen.value = false;
     else if (revealOpen.value) revealOpen.value = false;
   });
 onMounted(async () => {
@@ -555,6 +740,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(environmentClock); c
         <button class="nav-item" :class="{selected: nav==='stats'}" @click="nav='stats'; selected=undefined; standings=undefined; contestHome=undefined; discussionHome=undefined; loadTraining()"><BarChart3 :size="16" /> 统计</button>
         <button class="nav-item" :class="{selected: nav==='review'}" @click="nav='review'; selected=undefined; standings=undefined; contestHome=undefined; discussionHome=undefined; loadReview()"><NotebookPen :size="16" /> 错题本 <span v-if="reviewDue">{{ reviewDue }}</span></button>
         <button class="nav-item" :class="{selected: nav==='lists'}" @click="nav='lists'; selected=undefined; standings=undefined; contestHome=undefined; discussionHome=undefined"><ListChecks :size="16" /> 题单</button>
+        <button class="nav-item" :class="{selected: nav==='mock'}" @click="nav='mock'; selected=undefined; standings=undefined; contestHome=undefined; discussionHome=undefined; mockSummary=undefined; loadMocks(); loadList()"><Timer :size="16" /> 模拟赛</button>
         <button v-if="!features.personalMode" class="nav-item" :class="{selected: nav==='leaderboard'}" @click="nav='leaderboard'; selected=undefined; standings=undefined; contestHome=undefined; discussionHome=undefined; loadLeaderboard()"><Medal :size="16" /> 排行榜</button>
         <button class="nav-item" :class="{selected: nav==='history'}" @click="nav='history'; selected=undefined; standings=undefined; contestHome=undefined; discussionHome=undefined; loadHistory()"><History :size="17" /> 提交记录 <ArrowUpRight :size="14" class="push" /></button>
         <div class="library-title"><span>快速切换</span></div>
@@ -571,7 +757,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(environmentClock); c
 
       <div class="main-shell">
         <header class="topbar">
-          <div class="breadcrumb">在线评测<ChevronRight :size="12" /><b>{{ standings ? standings.title + ' · 排行榜' : discussionHome ? discussionHome.title + ' · 讨论版' : selected ? selected.title : contestHome ? contestHome.title : nav==='contests' ? '比赛' : nav==='history' ? '提交记录' : nav==='leaderboard' ? '排行榜' : nav==='activity' ? '活动中心' : nav==='skills' ? '算法学习' : nav==='stats' ? '训练统计' : nav==='review' ? '错题本' : nav==='lists' ? '题单' : '题库' }}</b></div>
+          <div class="breadcrumb">在线评测<ChevronRight :size="12" /><b>{{ standings ? standings.title + ' · 排行榜' : discussionHome ? discussionHome.title + ' · 讨论版' : selected ? selected.title : contestHome ? contestHome.title : nav==='contests' ? '比赛' : nav==='history' ? '提交记录' : nav==='leaderboard' ? '排行榜' : nav==='activity' ? '活动中心' : nav==='skills' ? '算法学习' : nav==='stats' ? '训练统计' : nav==='review' ? '错题本' : nav==='lists' ? '题单' : nav==='mock' ? '模拟赛' : '题库' }}</b></div>
           <div class="topbar-right"><EnvironmentStatus :value="environment" />
             <div class="runtime-tag"><span class="local-dot"></span>{{ platformTag }}<span class="separator">/</span><strong>C++23</strong></div>
             <div class="user-chip notif-chip">
@@ -605,8 +791,9 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(environmentClock); c
         <div v-if="notice" class="notice" role="status"><Check :size="16" />{{ notice }}</div>
 
         <ScoreboardReveal v-if="standings && revealOpen && standings.frozenRows" :frozen-rows="standings.frozenRows" :final-rows="standings.rows.map(r => ({ userId: r.userId, name: r.name || '已匿名', solved: r.solved, penalty: r.penalty, lastAcAt: r.lastAcAt, cells: r.cells }))" @close="revealOpen = false" />
-        <main v-if="standings" class="history-page"><div class="page-heading"><div><div class="eyebrow">STANDINGS</div><h1>{{ standings.title }} · 排行榜</h1><p class="muted">{{ phaseLabel(standings.phase) }}<template v-if="standings.startsAt"> · {{ fmtTime(standings.startsAt) }}<template v-if="standings.endsAt"> – {{ fmtTime(standings.endsAt) }}</template></template> · {{ standings.kind === 'fun' ? '娱乐赛：按通过数排名' : 'ICPC 赛制：通过数优先，罚时 = 用时（分钟）+ 每次错误提交 20 分钟' }}<template v-if="standings.frozen"> · <b>已封榜</b>（结束自动解冻）</template><template v-if="standings.rated"> · Rated<template v-if="standings.settled">，已结算校内 rating</template></template></p></div><div class="heading-actions"><button class="button secondary" @click="openStandings(standings.contestId)"><RefreshCw :size="15" />刷新</button><button v-if="standings.freezeMinutes && standings.freezeMinutes > 0 && standings.phase === 'finished' && standings.frozenRows" class="button primary" @click="revealOpen = true"><Play :size="15" />滚榜</button><button class="button secondary" @click="exportStandingsCsv"><Download :size="15" />导出 CSV</button><button class="button secondary" @click="contestHome ? backToContest() : (standings=undefined, nav='contests')"><ChevronLeft :size="15" />{{ contestHome ? '返回比赛主页' : '返回比赛列表' }}</button></div></div>
+        <main v-if="standings" class="history-page"><div class="page-heading"><div><div class="eyebrow">STANDINGS</div><h1>{{ standings.title }} · 排行榜</h1><p class="muted">{{ phaseLabel(standings.phase) }}<template v-if="standings.startsAt"> · {{ fmtTime(standings.startsAt) }}<template v-if="standings.endsAt"> – {{ fmtTime(standings.endsAt) }}</template></template> · {{ standings.kind === 'fun' ? '娱乐赛：按通过数排名' : 'ICPC 赛制：通过数优先，罚时 = 用时（分钟）+ 每次错误提交 20 分钟' }}<template v-if="standings.frozen"> · <b>已封榜</b>（结束自动解冻）</template><template v-if="standings.rated"> · Rated<template v-if="standings.settled">，已结算校内 rating</template></template></p></div><div class="heading-actions"><button class="button secondary" @click="openStandings(standings.contestId)"><RefreshCw :size="15" />刷新</button><button v-if="standings.freezeMinutes && standings.freezeMinutes > 0 && standings.phase === 'finished' && standings.frozenRows" class="button primary" @click="revealOpen = true"><Play :size="15" />滚榜</button><button class="button secondary" @click="exportStandingsCsv"><Download :size="15" />导出 CSV</button><button class="button secondary" @click="contestHome ? backToContest() : (standings=undefined, mockSummary ? (mockSummary=undefined, nav='mock', loadMocks()) : (nav='contests', loadContests()))"><ChevronLeft :size="15" />{{ contestHome ? '返回比赛主页' : mockSummary ? '返回模拟赛' : '返回比赛列表' }}</button></div></div>
           <div class="table-wrap standings-wrap"><table class="standings-table"><thead><tr><th>#</th><th>选手</th><th v-for="p in standings.problems" :key="p.problemId" class="cell-head" :class="{'cell-head-masked': p.letter === '?'}" :title="p.letter === '?' ? '该题题号尚未揭晓（AC≥50 或 ≥20% 参赛选手做出后逐步揭晓）' : p.title + ' · ' + p.rating">{{ p.letter }}</th><th>通过</th><th v-if="standings.kind !== 'fun'">罚时</th><th v-if="standings.rated && standings.settled">Rating</th></tr></thead>
+
             <tbody>
               <tr v-for="r in standings.rows" :key="r.userId" :class="{'own-row':r.userId===me?.id}">
                 <td><span class="problem-index">{{ r.rank }}</span></td>
@@ -618,10 +805,21 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(environmentClock); c
               </tr>
             </tbody>
           </table><div v-if="!standings.rows.length" class="empty-state">{{ standings.phase === 'running' ? '比赛进行中，还没有选手提交。' : '本场还没有有效提交。' }}</div></div>
+          <section v-if="standings.kind === 'mock' && mockSummary" class="work-panel mock-summary">
+            <div class="section-toolbar"><h3><Timer :size="15" /> 赛后总结</h3><span class="muted">{{ mockSummary.solved }} / {{ mockSummary.problemCount }} 通过 · 罚时 {{ mockSummary.penalty }} · 时长 {{ mockSummary.durationMinutes }} 分钟</span><button class="button secondary push" :disabled="mockAiBusy || !aiConfigured" :title="aiConfigured ? 'AI 教练按本场时间线写复盘，存入笔记' : '先在个人设置 · AI 助手里配置 AI 服务'" @click="generateMockReview"><Sparkles :size="15" />AI 复盘</button></div>
+            <div v-for="p in mockSummary.perProblem" :key="p.problemId" class="review-row">
+              <span class="problem-index">{{ p.label }}</span>
+              <button class="review-title" @click="select(p.problemId)"><strong>{{ p.title }}</strong><small class="muted">{{ p.accepted ? `${p.attempts} 次提交 · ${p.acMinute} 分钟 AC` : p.attempts ? `${p.attempts} 次提交未通过 · 最后判定 ${p.lastStatus}` : '未提交' }}</small></button>
+              <span v-if="p.attempts" class="verdict" :class="p.accepted ? 'success' : 'failed'">{{ p.accepted ? '+' + (p.attempts > 1 ? p.attempts : '') : '-' + p.attempts }}</span><span v-else class="muted">—</span>
+              <button class="button secondary" @click="select(p.problemId)"><Play :size="13" />重做</button>
+            </div>
+            <p class="muted">卡题提示：尝试次数最多、或 AC 分钟最大的题就是本场最大失分点——把它加进错题本隔天重做。</p>
+            <section v-if="mockAiText" class="mock-ai-review"><h4 class="section-label"><Sparkles :size="14" /> AI 教练复盘</h4><article v-if="!mockAiBusy" class="markdown" v-html="renderedMockAi"></article><p v-else class="muted">{{ mockAiText }}</p></section>
+          </section>
         </main>
 
         <main v-else-if="contestHome && !selected" class="history-page contest-home">
-          <div class="page-heading kind-banner" :class="'kind-banner-' + (contestHome.kind ?? 'formal')"><div><div class="eyebrow">CONTEST · {{ kindLabel(contestHome.kind ?? 'formal') }}</div><h1>{{ contestHome.title }}<span v-if="contestHome.rated" class="rated-chip" title="结束后结算校内 rating">RATED</span><span v-if="contestHome.frozen" class="phase-badge running" title="排行榜已冻结，结束自动解冻">已封榜</span><span class="phase-badge" :class="contestHome.phase">{{ phaseLabel(contestHome.phase) }}</span></h1><p class="muted"><template v-if="contestHome.startsAt">{{ fmtTime(contestHome.startsAt) }}<template v-if="contestHome.endsAt"> – {{ fmtTime(contestHome.endsAt) }}</template> · </template>{{ contestHome.phase==='upcoming' ? contestHome.problemCount + ' 道题，开赛后公布' : contestHome.problems.length + ' 道题' }}<span v-if="contestHome.phase==='upcoming'" class="countdown-text"> · {{ untilText(contestHome.startsAt!) }} 后开赛</span><span v-else-if="contestHome.phase==='running' && contestHome.endsAt" class="countdown-text live"> · <span class="local-dot"></span>{{ untilText(contestHome.endsAt) }} 后结束</span><template v-if="contestHome.rated && contestHome.settled"> · 已结算校内 rating</template></p></div><div class="heading-actions"><button class="button secondary" @click="openContestHome(contestHome.id)"><RefreshCw :size="15" />刷新</button><button class="button secondary" @click="openDiscussion(contestHome.id)"><MessageSquare :size="15" />讨论版<span v-if="discussions.length" class="muted">&nbsp;{{ discussions.length }}</span></button><button v-if="contestHome.phase!=='upcoming' && (contestHome.kind ?? 'formal') !== 'training'" class="button secondary" @click="openStandings(contestHome.id)"><BarChart3 :size="15" />排行榜</button><button v-if="contestHome.phase!=='upcoming'" class="button secondary" @click="openContest(contestHome.title)"><Layers :size="15" />在题库中筛选</button><button class="button secondary" @click="contestHome=undefined; loadContests()"><ChevronLeft :size="15" />返回比赛列表</button></div></div>
+          <div class="page-heading kind-banner" :class="'kind-banner-' + (contestHome.kind ?? 'formal')"><div><div class="eyebrow">CONTEST · {{ kindLabel(contestHome.kind ?? 'formal') }}</div><h1>{{ contestHome.title }}<span v-if="contestHome.rated" class="rated-chip" title="结束后结算校内 rating">RATED</span><span v-if="contestHome.frozen" class="phase-badge running" title="排行榜已冻结，结束自动解冻">已封榜</span><span class="phase-badge" :class="contestHome.phase">{{ phaseLabel(contestHome.phase) }}</span></h1><p class="muted"><template v-if="contestHome.startsAt">{{ fmtTime(contestHome.startsAt) }}<template v-if="contestHome.endsAt"> – {{ fmtTime(contestHome.endsAt) }}</template> · </template>{{ contestHome.phase==='upcoming' ? contestHome.problemCount + ' 道题，开赛后公布' : contestHome.problems.length + ' 道题' }}<span v-if="contestHome.phase==='upcoming'" class="countdown-text"> · {{ untilText(contestHome.startsAt!) }} 后开赛</span><span v-else-if="contestHome.phase==='running' && contestHome.endsAt" class="countdown-text live"> · <span class="local-dot"></span>{{ untilText(contestHome.endsAt) }} 后结束</span><template v-if="contestHome.rated && contestHome.settled"> · 已结算校内 rating</template></p></div><div class="heading-actions"><button class="button secondary" @click="openContestHome(contestHome.id)"><RefreshCw :size="15" />刷新</button><button v-if="contestHome.kind !== 'mock'" class="button secondary" @click="openDiscussion(contestHome.id)"><MessageSquare :size="15" />讨论版<span v-if="discussions.length" class="muted">&nbsp;{{ discussions.length }}</span></button><button v-if="contestHome.phase!=='upcoming' && (contestHome.kind ?? 'formal') !== 'training' && !(contestHome.kind === 'mock' && contestHome.phase === 'running')" class="button secondary" @click="openStandings(contestHome.id)"><BarChart3 :size="15" />排行榜</button><button v-if="contestHome.kind === 'mock' && contestHome.phase === 'finished'" class="button primary" @click="openMockSummary(contestHome)"><Timer :size="15" />赛后总结</button><button v-if="contestHome.phase!=='upcoming'" class="button secondary" @click="openContest(contestHome.title)"><Layers :size="15" />在题库中筛选</button><button class="button secondary" @click="contestHome.kind === 'mock' ? backFromContestViews() : (contestHome=undefined, loadContests())"><ChevronLeft :size="15" />{{ contestHome.kind === 'mock' ? '返回模拟赛' : '返回比赛列表' }}</button></div></div>
           <article v-if="contestHome.description" class="markdown contest-description" v-html="contestDescription" v-math></article>
           <div class="contest-staff"><div><h4><Users :size="14" /> 出题人员</h4><div class="chips"><span v-for="u in contestHome.setters" :key="u.userId" class="chip">{{ u.name }}</span><span v-if="!contestHome.setters.length" class="muted">未公布</span></div></div><div><h4><Check :size="14" /> 内测人员</h4><div class="chips"><span v-for="u in contestHome.testers" :key="u.userId" class="chip">{{ u.name }}</span><span v-if="!contestHome.testers.length" class="muted">未公布</span></div></div></div>
           <div class="contest-clarifications"><div class="section-toolbar"><h3><Send :size="15" /> 问题反馈</h3><button v-if="contestHome.phase!=='upcoming' && contestHome.phase!=='finished'" class="button secondary" @click="askOpen=!askOpen">{{ askOpen ? '收起' : '我要提问' }}</button></div>
@@ -722,7 +920,41 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(environmentClock); c
         </main>
 
         <main v-else-if="nav==='lists' && !selected" class="history-page">
-          <ProblemLists :problems="problems" :solved-ids="training?.solvedProblemIds ?? []" :attempted-ids="training?.attemptedProblemIds ?? []" @open-problem="id => select(id)" />
+          <ProblemLists :problems="problems" :solved-ids="training?.solvedProblemIds ?? []" :attempted-ids="training?.attemptedProblemIds ?? []" @open-problem="id => select(id)" @start-mock="startMockFromList" />
+        </main>
+
+        <main v-else-if="nav==='mock' && !selected" class="history-page">
+          <div class="page-heading"><div><div class="eyebrow">MOCK CONTEST</div><h1>模拟赛</h1><p class="muted">VP 训练场：选题组、定时长，赛内不看排行榜，结束后出完整总结（时间线 / 罚时 / 卡题分析）。</p></div><div class="heading-actions"><button class="button primary" @click="mockCreating = !mockCreating"><Timer :size="15" />{{ mockCreating ? '收起' : '开始模拟赛' }}</button><button class="button secondary" @click="vpOpen = true; vpQuery = ''; vpPreview = undefined; vpPicked = []; vpLog = []"><Globe :size="15" />CF 真赛 VP</button><button class="button secondary" @click="loadMocks"><RefreshCw :size="15" />刷新</button></div></div>
+          <div v-if="mockCreating" class="work-panel mock-create">
+            <div class="set-bar">
+              <div class="search-box"><Search :size="15" /><input v-model="mockSearch" autocomplete="off" placeholder="搜索题名挑选题目…" aria-label="搜索题名" /></div>
+              <select v-model.number="mockDuration" aria-label="比赛时长"><option v-for="m in [60, 90, 120, 150, 180]" :key="m" :value="m">{{ m }} 分钟</option></select>
+              <input v-model="mockTitle" class="mock-title-input" autocomplete="off" placeholder="标题（留空自动生成）" aria-label="模拟赛标题" />
+            </div>
+            <div class="chips mock-picked"><span v-for="pid in mockPicked" :key="pid" class="chip" title="点击移除" @click="mockPicked = mockPicked.filter(x => x !== pid)">{{ problems.find(p => p.id === pid)?.title ?? pid }} ✕</span><span v-if="!mockPicked.length" class="muted">从下方结果点选题目（建议按真实赛制混难度）</span><span v-else class="muted">已选 {{ mockPicked.length }} 道</span></div>
+            <div class="problem-list mock-pick-list">
+              <button v-for="p in mockCandidates" :key="p.id" class="problem-link" :class="{current: mockPicked.includes(p.id)}" @click="mockPicked.includes(p.id) ? mockPicked = mockPicked.filter(x => x !== p.id) : mockPicked.push(p.id)">
+                <span class="problem-link-content"><strong>{{ p.title }}</strong><span><b :style="{color: ratingColor(p.rating)}">{{ p.rating || '—' }}</b> · {{ p.testCount }} 点</span></span><Check v-if="mockPicked.includes(p.id)" :size="14" />
+              </button>
+              <p v-if="!mockCandidates.length" class="muted empty-small">没有匹配的题目。</p>
+            </div>
+            <div class="profile-actions"><button class="button primary" :disabled="mockBusy || !mockPicked.length" @click="createMock"><Play :size="14" />开始计时</button><span class="muted">点击即开赛：立即进入考场视图，时长 {{ mockDuration }} 分钟，结束后出赛后总结。</span></div>
+          </div>
+          <div class="contest-list">
+            <div v-for="m in mocks" :key="m.id" class="contest-row">
+              <button class="contest-main" @click="m.phase === 'running' ? openContestHome(m.id) : openMockSummary(m)">
+                <span class="contest-title-line"><span class="kind-badge kind-mock">{{ kindLabel('mock') }}</span><Timer :size="15" class="success-text" /><strong>{{ m.title }}</strong><span class="phase-badge" :class="m.phase">{{ phaseLabel(m.phase) }}</span></span>
+                <span class="contest-info">
+                  <span class="muted">{{ m.problemCount }} 道题 · {{ m.durationMinutes }} 分钟</span>
+                  <span v-if="m.phase === 'running' && m.endsAt" class="countdown-text live"><span class="local-dot"></span>{{ untilText(m.endsAt) }} 后结束 · 点此进入考场</span>
+                  <span v-else-if="m.phase === 'finished'" class="muted">成绩：{{ m.solved }} / {{ m.problemCount }} · 罚时 {{ m.penalty }} · 点此看总结</span>
+                </span>
+              </button>
+              <button v-if="m.phase === 'finished'" class="button secondary" @click="openMockSummary(m)"><BarChart3 :size="14" />总结</button>
+              <button class="button secondary" @click="abandonMock(m)">放弃</button>
+            </div>
+            <p v-if="!mocks?.length" class="muted empty-small">还没有模拟赛。选一组题开始第一场 VP。</p>
+          </div>
         </main>
 
         <main v-else-if="nav==='review' && !selected" class="history-page">
@@ -737,6 +969,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(environmentClock); c
             <select v-model="ratingBand" aria-label="难度筛选"><option v-for="b in ratingBands" :value="b.value">{{ b.label }}</option></select>
             <select v-model="contestFilter" aria-label="比赛筛选"><option value="all">全部比赛</option><option v-for="c in contests" :value="c.title">{{ c.title }}</option><option value="none">未分组</option></select><select v-model="tagFilter" aria-label="标签筛选"><option value="all">全部标签</option><option v-for="t in allTags" :key="t" :value="t">{{ t }}</option></select>
             <select v-model="statusFilter" aria-label="状态筛选"><option value="all">全部状态</option><option value="solved">已解决</option><option value="attempted">尝试过</option><option value="unsolved">未解决</option></select>
+            <button class="button secondary" title="同步你在 Codeforces 的已刷题清单，防重复刷" @click="openCfHistory"><Clock :size="14" />CF 历史</button>
             <button v-if="search||filter!=='all'||contestFilter!=='all'||statusFilter!=='all'||ratingBand!=='all'||tagFilter!=='all'" class="button secondary" @click="search=''; filter='all'; contestFilter='all'; statusFilter='all'; ratingBand='all'; tagFilter='all'"><Filter :size="14" />清除筛选</button>
             <button v-if="tagFilter!=='all' && skillNodeByTag(tagFilter)" class="button secondary skill-return" @click="openSkill(tagFilter)"><GraduationCap :size="14" />在学习页查看「{{ skillNodeByTag(tagFilter)!.name }}」</button>
           </div>
@@ -744,7 +977,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(environmentClock); c
             <tbody>
               <tr v-for="(p,i) in setRows" :key="p.id" tabindex="0" @keydown.enter="select(p.id)" @click="select(p.id)">
                 <td><span class="problem-index">{{ p.contestLabel || String(i+1).padStart(2,'0') }}</span></td>
-                <td class="set-title"><strong>{{ p.title }}</strong></td>
+                <td class="set-title"><strong>{{ p.title }}</strong><span v-if="isCfSolved(p)" class="cf-done" title="你在 Codeforces 已通过该题（来自 CF 已刷清单）">CF 已刷</span></td>
                 <td class="muted">{{ p.contestTitle || '未分组' }}</td>
                 <td><b class="rating-cell" :style="{color:ratingColor(p.rating)}">{{ p.rating || '—' }}</b></td>
                 <td><span class="mode-badge" :style="{color:modeInfo(p.mode).color,background:modeInfo(p.mode).color+'12'}">{{ modeInfo(p.mode).label }}</span></td>
@@ -760,10 +993,19 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(environmentClock); c
           <div class="page-heading"><div><div class="eyebrow">PROBLEM <span class="tiny-rule"></span> {{ info.short }}</div><h1>{{ selected.title }}</h1><div class="problem-meta"><span class="mode-badge" :style="{color:info.color,background:info.color+'12'}">{{ info.label }}</span><span>{{ selected.limits.cpuMs }} ms</span><span>{{ selected.limits.memoryMiB }} MiB</span><span>{{ selected.tests.length }} 个测试点</span><span v-if="selected.authorName">出题人 · {{ selected.authorName }}</span><span v-if="bridgeTagOf(selected)" class="mode-badge" title="回解导入的题目：复习调度在回解，AC 后自动回写重做结果" style="color:#1e5ea8;background:#e8f0fa">回解 · 重做</span><span v-if="contestFirstBlood" class="medal-dot" title="本场比赛该题的首个 AC">🩸 一血 · {{ contestFirstBlood.name }}</span><span v-for="t in (selected.tags ?? [])" :key="t" class="mode-badge" :class="{'tag-link': !!skillNodeByTag(t)}" :title="skillNodeByTag(t) ? '在学习页查看「' + skillNodeByTag(t)!.name + '」' : ''" style="color:#637766;background:#f2f6eb" @click="openSkill(t)">{{ t }}</span><span v-if="selected.contestTitle" class="muted">{{ selected.contestTitle }}<template v-if="selected.contestLabel"> · {{ selected.contestLabel }}</template></span></div></div><div class="heading-actions"><button v-if="bridgeTagOf(selected)" class="button secondary" :disabled="busy" @click="writebackBridge"><Link2 :size="15" />回写回解</button><button class="button secondary" @click="openListPicker"><ListChecks :size="15" />题单</button><button v-if="inNotebook" class="button secondary" @click="removeFromNotebook"><NotebookPen :size="15" />已在错题本 · 移出</button><button v-else class="button secondary" @click="addToNotebook"><NotebookPen :size="15" />加入错题本</button><button class="button secondary" @click="contestHome ? backToContest() : back()"><ChevronLeft :size="15" />{{ contestHome ? '返回比赛主页' : '返回题库' }}</button></div></div>
           <div class="work-grid">
             <section class="work-panel">
-              <div class="panel-tabs"><button :class="{active:tab==='statement'}" @click="tab='statement'"><BookOpen :size="16" />题目说明</button><button :class="{active:tab==='code'}" @click="tab='code'"><Code2 :size="17" />编写代码</button><button :class="{active:tab==='note'}" @click="tab='note'"><NotebookPen :size="16" />笔记</button><span class="push file-label">{{ tab==='code'?'main.cpp':tab==='note'?'notes.md':'README.md' }}</span></div>
+              <div class="panel-tabs"><button :class="{active:tab==='statement'}" @click="tab='statement'"><BookOpen :size="16" />题目说明</button><button :class="{active:tab==='code'}" @click="tab='code'"><Code2 :size="17" />编写代码</button><button :class="{active:tab==='note'}" @click="tab='note'"><NotebookPen :size="16" />笔记</button><button :class="{active:tab==='duel'}" @click="tab='duel'"><GitCompare :size="16" />对拍</button><span class="push file-label">{{ tab==='code'?'main.cpp':tab==='note'?'notes.md':tab==='duel'?'brute.cpp':'README.md' }}</span></div>
               <div v-if="tab==='statement'" class="statement-area"><div class="mode-callout" :style="{'--mode':info.color}"><span class="callout-icon"><Layers :size="19" /></span><div><strong>{{ info.label }}</strong><p>{{ info.description }}</p></div></div><article class="markdown" v-html="rendered" v-math></article><article v-if="selected.editorial" class="markdown editorial-block" v-math><h2>题解 · Editorial</h2><div v-html="renderedEditorial"></div></article><PublicFlowPreview v-if="selected.communicationSample" :sample="selected.communicationSample" /><div v-if="selected.protocol" class="protocol-note"><strong>读写约定</strong><p>{{ selected.protocol }}</p></div><div class="sample-grid" v-if="selected.tests[0] && (selected.tests[0].input || selected.tests[0].answer)"><div><div class="sample-label">{{ selected.mode === 'Multiprocess' ? '测试数据（仅调度器读取）' : '示例输入' }}<button class="copy-btn" v-if="selected.tests[0].input" @click="copySample(selected.tests[0].input, 'in')"><Copy :size="12" />{{ copiedSample==='in' ? '已复制' : '复制' }}</button></div><pre>{{ selected.tests[0].input || '（由评测程序提供）' }}</pre></div><div><div class="sample-label">{{ selected.mode === 'Multiprocess' ? '参考判定（仅调度器读取）' : '参考答案' }}<button class="copy-btn" v-if="selected.tests[0].answer" @click="copySample(selected.tests[0].answer, 'ans')"><Copy :size="12" />{{ copiedSample==='ans' ? '已复制' : '复制' }}</button></div><pre>{{ selected.tests[0].answer || '（由判题程序决定）' }}</pre></div></div><div class="statement-footer"><span>{{ latest ? '最近提交：'+statusLabel(latest.status) : '准备好后，切换到代码编辑器开始。' }}</span><button class="button secondary" @click="aiHintsOpen = !aiHintsOpen"><Sparkles :size="14" />AI 点拨</button><button class="button primary" @click="tab='code'">开始编写<ChevronRight :size="16" /></button></div></div>
               <AiTutorPanel v-if="tab==='statement' && aiHintsOpen && selected" mode="hints" :problem="selected" :attempts="aiAttempts" :last-status="aiLastStatus" />
               <template v-else-if="tab==='code'"><div class="editor-toolbar"><span><span class="file-dot"></span>C++23 <span class="muted">/ GNU G++</span></span><div class="toolbar-actions"><button @click="loadExample()">读写模板</button><label><Upload :size="13" />载入 .cpp<input hidden type="file" accept=".cpp,.cc,.cxx" @change="uploadCode" /></label></div></div><div class="editor-keymap"><CodeEditor v-model="source" @submit="submit" /></div><div class="editor-footer"><span><span class="local-dot"></span>{{ draftSaved }} · <kbd>Ctrl</kbd>+<kbd>Enter</kbd> 提交</span><kbd>UTF-8</kbd></div></template>
+              <div v-else-if="tab==='duel'" class="brute-workspace">
+                <p class="muted">对拍：贴一份「暴力/候选程序」用本题全部测试点逐点运行。全 AC 只说明现有数据无法区分它（数据可能不够强）；WA/TLE 则帮你定位正解漏洞或验证数据强度。首个非 AC 即停。</p>
+                <textarea v-model="bruteSource" class="brute-source" rows="10" placeholder="// 与评测同语义：stdin 读入、stdout 输出，按题目时限运行" aria-label="暴力程序源码"></textarea>
+                <div class="note-footer"><span class="muted">{{ selected.tests.length }} 个测试点</span><button class="button secondary" :disabled="bruteBusy || !bruteSource.trim() || !selected.tests.length" @click="runBrute"><Play :size="14" />运行对拍</button></div>
+                <div v-if="bruteRows?.length" class="brute-cases">
+                  <span v-for="r in bruteRows" :key="r.name" class="brute-case" :class="r.verdict === 'AC' ? 'brute-ok' : 'brute-warn'">#{{ r.name }} {{ r.verdict }}<small>{{ Math.round(r.cpuMs) }}ms</small></span>
+                </div>
+                <p v-if="bruteEvidence" class="brute-note" :class="bruteEvidence.tone">{{ bruteEvidence.text }}<template v-if="bruteStopped">（已在首个非 AC 测试点停止）</template></p>
+              </div>
               <div v-else class="note-area"><textarea v-model="noteText" class="note-input" rows="12" placeholder="解题思路、坑点、关键结论……（Markdown，仅自己可见；清空并保存即删除）" aria-label="题目笔记"></textarea><div class="note-footer"><span class="muted">{{ noteText.length }} / 50000 字符</span><div class="note-footer-actions"><button class="button secondary" @click="aiRecapOpen = !aiRecapOpen"><Bot :size="14" />AI 复盘</button><button class="button secondary" :disabled="busy || noteText.length > 50000" @click="saveNote"><Check :size="14" />保存笔记</button></div></div><AiTutorPanel v-if="aiRecapOpen && selected" mode="recap" :problem="selected" :source="snapshotSource" :attempts="aiAttempts" :last-status="aiLastStatus" @append-note="md => noteText = appendRecap(noteText, md)" /><article v-if="noteText.trim()" class="markdown note-preview" v-html="renderedNoteHtml" v-math></article></div>
               <div class="submit-bar"><div><span class="language-pill">C++23</span><span class="muted">-O2 · 标准输入输出</span></div><button v-if="running && canViewSource" class="button secondary" @click="cancel"><Square :size="14" />取消评测</button><button v-else class="button primary" :disabled="busy || !source.trim() || !selected.tests.length" @click="submit"><Play :size="15" fill="currentColor" />提交评测</button></div>
             </section>
@@ -792,6 +1034,43 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(environmentClock); c
           </div>
           <p v-else class="muted empty-small">还没有题单，新建一个吧。</p>
           <div class="list-new"><input v-model="listDraft" placeholder="新题单标题（≤60 字）" maxlength="60" aria-label="新题单标题" @keyup.enter="createListAndAdd" /><button class="button secondary" :disabled="busy || !listDraft.trim()" @click="createListAndAdd"><Plus :size="14" />新建并加入</button></div>
+        </div>
+      </section></div>
+
+      <div v-if="cfHistoryOpen" class="modal-backdrop"><section class="modal small-modal" role="dialog" aria-modal="true" aria-label="CF 已刷历史"><header class="modal-header"><h2>CF 已刷历史</h2><button class="icon-btn" aria-label="关闭" @click="cfHistoryOpen=false"><X :size="20" /></button></header>
+        <div class="modal-body">
+          <p class="muted">同步你在 Codeforces 的 AC 清单：已在题库的标「已在题库」，没练过的可勾选批量导入（约 3 秒/题，无评级题会跳过）。</p>
+          <div class="list-new"><input v-model="cfHandleInput" autocomplete="off" placeholder="CF handle（默认用已绑定账号）" @keyup.enter="syncCfHistory" /><button class="button secondary" :disabled="cfBusy || busy" @click="syncCfHistory"><RefreshCw :size="14" />同步</button></div>
+          <p v-if="cfNotice" class="muted">{{ cfNotice }}</p>
+          <div v-if="cfHistory?.items?.length" class="problem-list cf-history-list">
+            <button v-for="item in cfHistory.items" :key="item.key" class="problem-link" :class="{current: cfPicked.includes(item.key)}" :disabled="cfInLibrary(item.key) || cfImporting" @click="!cfInLibrary(item.key) && toggleCfPick(item.key)">
+              <span class="problem-link-content"><strong>{{ item.name }}</strong><span>{{ item.key }} · <b :style="{color: ratingColor(item.rating ?? 0)}">{{ item.rating ?? '—' }}</b> · {{ item.acCount }} 次 AC</span></span>
+              <span class="muted">{{ cfInLibrary(item.key) ? '已在题库' : cfPicked.includes(item.key) ? '已勾选' : '' }}</span>
+            </button>
+          </div>
+          <p v-else-if="cfHistory" class="muted empty-small">这份 handle 在 CF 上还没有 AC 记录。</p>
+          <div v-if="cfPicked.length" class="list-new"><button class="button primary" :disabled="cfImporting" @click="importPicked"><Download :size="14" />导入所选（{{ cfPicked.length }}）</button><span v-if="cfImporting" class="muted">{{ cfImportDone }} / {{ cfImportTotal }} …每题约 3 秒，请勿关闭</span></div>
+          <div v-if="cfImportLog.length" class="cf-import-log"><span v-for="(l, i) in cfImportLog.slice(0, 8)" :key="i" class="muted">{{ l }}</span></div>
+        </div>
+      </section></div>
+
+      <div v-if="vpOpen" class="modal-backdrop"><section class="modal small-modal" role="dialog" aria-modal="true" aria-label="CF 真赛 VP"><header class="modal-header"><h2>CF 真赛 VP</h2><button class="icon-btn" aria-label="关闭" @click="vpOpen=false"><X :size="20" /></button></header>
+        <div class="modal-body">
+          <p class="muted">输入 Codeforces 比赛 ID 或链接，拉取官方题集；已入库标「已在题库」、你刷过的标「CF 已刷」（默认排除，做过再 VP 会虚高）。导入完成后立即开赛。</p>
+          <div class="list-new"><input v-model="vpQuery" autocomplete="off" placeholder="比赛 ID（如 2280）或比赛链接" @keyup.enter="fetchVpPreview" /><button class="button secondary" :disabled="busy || vpImporting" @click="fetchVpPreview"><RefreshCw :size="14" />获取赛题</button></div>
+          <template v-if="vpPreview">
+            <div class="chips mock-picked"><span class="muted">{{ vpPreview.name }} · {{ vpPreview.problems.length }} 题 · 官方时长 {{ vpPreview.durationMinutes }} 分钟</span></div>
+            <div class="problem-list cf-history-list">
+              <button v-for="p in vpPreview.problems" :key="p.key" class="problem-link" :class="{current: vpPicked.includes(p.key)}" :disabled="p.inLibrary || vpImporting" @click="!p.inLibrary && toggleVpPick(p.key)">
+                <span class="problem-link-content"><strong>{{ p.index }} · {{ p.name || vpPreview.name }}</strong><span><b :style="{color: ratingColor(p.rating)}">{{ p.rating || '—' }}</b> · {{ p.key }}</span></span>
+                <span class="muted">{{ p.inLibrary ? '已在题库' : p.solved ? 'CF 已刷' : vpPicked.includes(p.key) ? '已勾选' : '' }}</span>
+              </button>
+            </div>
+            <label class="checkbox"><input type="checkbox" v-model="vpIncludeSolved" @change="vpIncludeSolvedToggle" :disabled="vpImporting" /> 把已刷过的题也排进考场（默认排除）</label>
+            <div class="list-new"><label class="backup-import-label">时长<input v-model.number="vpDuration" type="number" min="10" max="300" step="10" style="width:80px" /> 分钟（10–300）</label></div>
+            <div class="list-new"><button class="button primary" :disabled="vpImporting || !vpPicked.length" @click="launchVp"><Play :size="14" />导入并开赛（{{ vpPicked.length }}）</button><span v-if="vpImporting" class="muted">{{ vpDone }} / {{ vpTotal }} …每题约 3 秒，请勿关闭</span></div>
+            <div v-if="vpLog.length" class="cf-import-log"><span v-for="(l, i) in vpLog.slice(0, 10)" :key="i" class="muted">{{ l }}</span></div>
+          </template>
         </div>
       </section></div>
 
@@ -829,6 +1108,12 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(environmentClock); c
             <label>确认新密码<input v-model="passwordForm.confirm" type="password" autocomplete="new-password" /></label>
           </div>
           <div class="profile-actions"><button class="button secondary" :disabled="busy || !passwordForm.current || !passwordForm.next" @click="savePassword">修改密码</button></div>
+          <h3 class="section-label" style="margin-top:18px">数据备份</h3>
+          <p class="muted">一键导出错题本、笔记、题单、CF 已刷清单（不含密码）；恢复按 id 合并覆盖，可跨设备迁移。</p>
+          <div class="profile-actions">
+            <button class="button secondary" :disabled="busy" @click="exportBackup"><Download :size="14" />导出备份</button>
+            <label class="button secondary backup-import-label"><Upload :size="14" />导入恢复<input hidden type="file" accept=".json" @change="importBackup" /></label>
+          </div>
 
 </div><div v-else-if="profileSection==='ai'">
           <h3 class="section-label">AI 助手配置</h3>

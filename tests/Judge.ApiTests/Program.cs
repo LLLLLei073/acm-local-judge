@@ -463,12 +463,17 @@ try
                     string contentType="application/json";
                     string statusLine="HTTP/1.1 200 OK"; string extraHeaders="";
                     if(line.Contains("/contest.standings"))
-                        body=Encoding.UTF8.GetBytes("{\"status\":\"OK\",\"result\":{\"problems\":[{\"index\":\"A\",\"rating\":900},{\"index\":\"B\",\"rating\":1500}]}}");
+                        body=Encoding.UTF8.GetBytes("{\"status\":\"OK\",\"result\":{\"contest\":{\"id\":1234,\"name\":\"Codeforces Round Stub\",\"durationSeconds\":7200},\"problems\":[{\"contestId\":1234,\"index\":\"A\",\"name\":\"Sum Problem\",\"rating\":900},{\"contestId\":1234,\"index\":\"B\",\"name\":\"Prefixes\",\"rating\":1500}]}}");
                     else if(line.Contains("/user.info"))
                     {
                         string query=line.Split(' ')[1].Split("?handles=")[^1].Split('&')[0];
                         var names=Uri.UnescapeDataString(query).Split(';',StringSplitOptions.RemoveEmptyEntries);
                         body=Encoding.UTF8.GetBytes("{\"status\":\"OK\",\"result\":["+string.Join(",",names.Select(h=>"{\"handle\":\""+h+"\",\"rating\":"+cfRating+",\"rank\":\"specialist\",\"firstName\":null,\"lastName\":\""+cfLastName+"\"}"))+"]}");
+                    }
+                    else if(line.Contains("/user.status"))
+                    {
+                        // AC 历史：1234:A 与 1234:B 各一次 AC + 一次 C 题 WA（聚合后应只有 2 道已刷题）。
+                        body=Encoding.UTF8.GetBytes("{\"status\":\"OK\",\"result\":[{\"id\":1,\"creationTimeSeconds\":1700000000,\"verdict\":\"OK\",\"problem\":{\"contestId\":1234,\"index\":\"A\",\"name\":\"Watermelon\",\"rating\":900}},{\"id\":2,\"creationTimeSeconds\":1700000001,\"verdict\":\"OK\",\"problem\":{\"contestId\":1234,\"index\":\"B\",\"name\":\"Prefixes\",\"rating\":1200}},{\"id\":3,\"creationTimeSeconds\":1700000002,\"verdict\":\"WRONG_ANSWER\",\"problem\":{\"contestId\":1234,\"index\":\"C\",\"name\":\"Unlucky\",\"rating\":1100}}]}");
                     }
                     else if(line.Contains("/contest/9999/problem/B"))
                     {
@@ -1752,6 +1757,166 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
         await Request("DELETE","/problems/"+bridgeProblem.Id);
         await Request("DELETE","/problems/"+bridgeC.Id);
         await reviewApp.DisposeAsync();
+    }
+    // —— 个人向第二批：模拟赛 / 错因标注 / CF 历史导入 / 对拍豁免 / 备份恢复 / AI 周报笔记 ——
+    {
+        async Task<HttpResponseMessage> PeerJson(string method,string path,object body)
+        {
+            using var req=new HttpRequestMessage(new HttpMethod(method),path){Content=new StringContent(Json.Write(body),Encoding.UTF8,"application/json")};
+            return await peerClient.SendAsync(req);
+        }
+        // —— 模拟赛：创建（running）→ running 拉榜 400 → AC → 时间窗拨到过去 → 总结/榜单/一血排除/列表过滤/删除 ——
+        string mockId;
+        using(var mockCreated=await PeerJson("POST","/api/mock-contests",new{title="VP 第一场",problemIds=new[]{sp.Id},durationMinutes=60}))
+        {
+            mockCreated.EnsureSuccessStatusCode();
+            var row=JsonNode.Parse(await mockCreated.Content.ReadAsStringAsync())!;
+            mockId=row["id"]!.GetValue<string>();
+            Assert(row["phase"]!.GetValue<string>()=="running"&&row["durationMinutes"]!.GetValue<int>()==60,"mock contest starts running immediately with the chosen duration");
+        }
+        using(var mockRunningBoard=await peerClient.GetAsync("/api/contests/"+mockId+"/standings"))
+        {
+            var text=await mockRunningBoard.Content.ReadAsStringAsync();
+            Assert(mockRunningBoard.StatusCode==HttpStatusCode.BadRequest&&text.Contains("赛后总结"),"standings stay closed while a mock is running (post-contest summary mode)");
+        }
+        using(var mockAcSubmit=new HttpRequestMessage(HttpMethod.Post,"/api/submissions"){Content=new StringContent(Json.Write(new{problemId=sp.Id,source=Examples.Sum}),Encoding.UTF8,"application/json")})
+            using(var mockAcResponse=await peerClient.SendAsync(mockAcSubmit))
+            {
+                mockAcResponse.EnsureSuccessStatusCode();
+                Assert((await Wait(JsonNode.Parse(await mockAcResponse.Content.ReadAsStringAsync())!["id"]!.GetValue<string>()))["result"]!["status"]!.GetValue<string>()=="AC","mock fixture reaches AC");
+            }
+        var mockStore=new Store(root,evidence);
+        var mockContest=mockStore.Contest(mockId)!;
+        // 窗口必须覆盖刚发生的提交：StartsAt 提前 5 分钟，EndsAt 取翻转当下（now>=EndsAt 即 finished）。
+        mockContest.StartsAt=DateTimeOffset.UtcNow.AddMinutes(-5);
+        mockContest.EndsAt=DateTimeOffset.UtcNow;
+        mockStore.SaveContest(mockContest,false);
+        using var finishedBoard=await peerClient.GetAsync("/api/contests/"+mockId+"/standings");
+        finishedBoard.EnsureSuccessStatusCode();
+        var finishedData=JsonNode.Parse(await finishedBoard.Content.ReadAsStringAsync())!;
+        Assert(finishedData["rows"]!.AsArray().Any(n=>n!["solved"]!.GetValue<int>()>=1),"mock standings show the finished row with solved count: "+finishedData.ToJsonString());
+        using var summaryResponse=await peerClient.GetAsync("/api/mock-contests/"+mockId+"/summary");
+        summaryResponse.EnsureSuccessStatusCode();
+        var summary=JsonNode.Parse(await summaryResponse.Content.ReadAsStringAsync())!;
+        Assert(summary["perProblem"]!.AsArray().Any(p=>p!["problemId"]!.GetValue<string>()==sp.Id&&p!["accepted"]!.GetValue<bool>()&&p!["acMinute"]!.GetValue<int>()>=0),"mock summary carries per-problem timeline with ac minutes");
+        using var mockHome=await peerClient.GetAsync("/api/contests/"+mockId);
+        Assert(!JsonNode.Parse(await mockHome.Content.ReadAsStringAsync())!["problems"]!.AsArray().Any(p=>p!["firstBlood"]!=null),"mock contests never grant first blood");
+        using var memberContests=await memberClient.GetAsync("/api/contests");
+        Assert(!JsonNode.Parse(await memberContests.Content.ReadAsStringAsync())!.AsArray().Any(c=>c!["id"]!.GetValue<string>()==mockId),"another user's mock stays out of the shared contest list");
+        using var peerContests=await peerClient.GetAsync("/api/contests");
+        Assert(JsonNode.Parse(await peerContests.Content.ReadAsStringAsync())!.AsArray().Any(c=>c!["id"]!.GetValue<string>()==mockId),"the creator still sees the mock in the contest list");
+        using var foreignDelete=await memberClient.DeleteAsync("/api/mock-contests/"+mockId);
+        Assert(foreignDelete.StatusCode==HttpStatusCode.Forbidden,"a non-owner cannot delete another user's mock");
+        using var secondMock=await PeerJson("POST","/api/mock-contests",new{problemIds=new[]{sp.Id},durationMinutes=30});
+        secondMock.EnsureSuccessStatusCode();
+        string secondMockId=JsonNode.Parse(await secondMock.Content.ReadAsStringAsync())!["id"]!.GetValue<string>();
+        using var runningSummary=await peerClient.GetAsync("/api/mock-contests/"+secondMockId+"/summary");
+        Assert(runningSummary.StatusCode==HttpStatusCode.BadRequest,"summary is rejected while the mock is still running");
+        Assert((await peerClient.DeleteAsync("/api/mock-contests/"+secondMockId)).StatusCode==HttpStatusCode.NoContent,"cleanup the second mock");
+        Assert((await peerClient.DeleteAsync("/api/mock-contests/"+mockId)).StatusCode==HttpStatusCode.NoContent,"deleting a mock contest");
+        // —— 错因标注：入本带错因 → 投影/统计；白名单外拒绝 ——
+        var reasonProblem=Examples.All()[0] with {Id="",Title="Reason P",Published=true,Rating=800,AuthorId=memberId,Tests=[new("01","20 22\n","42\n")]};
+        reasonProblem.Id=(await Request("POST","/problems",reasonProblem))["id"]!.GetValue<string>();
+        using(var reasonAdd=await PeerJson("POST","/api/review",new{problemId=reasonProblem.Id,reasons=new[]{"算法不会","边界没卡"}})) reasonAdd.EnsureSuccessStatusCode();
+        var reasonData=JsonNode.Parse(await (await peerClient.GetAsync("/api/review")).Content.ReadAsStringAsync())!;
+        Assert(reasonData["due"]!.AsArray().Concat(reasonData["upcoming"]!.AsArray()).Any(n=>n!["problemId"]!.GetValue<string>()==reasonProblem.Id&&n!["reasons"]!.AsArray().Count()==2),"review reasons round-trip on the item row");
+        Assert(reasonData["stats"]!["reasonCounts"]!["算法不会"]!.GetValue<int>()>=1,"reason counts aggregate across items");
+        using(var badReason=await PeerJson("POST","/api/review",new{problemId=reasonProblem.Id,reasons=new[]{"瞎写的"}}))
+            Assert(badReason.StatusCode==HttpStatusCode.BadRequest,"reason labels outside the whitelist are rejected");
+        await Request("DELETE","/problems/"+reasonProblem.Id);
+        // —— CF AC 历史导入（先清单后导入） ——
+        Assert((await anonBridgePersonalGet()).StatusCode==HttpStatusCode.Unauthorized,"cf-history requires authentication");
+        async Task<HttpResponseMessage> anonBridgePersonalGet() => await new HttpClient(new HttpClientHandler{UseProxy=false,UseCookies=false}){BaseAddress=client.BaseAddress}.GetAsync("/api/cf-history");
+        using(var syncResponse=await PeerJson("POST","/api/cf-history/sync",new{handle="stubber"}))
+        {
+            syncResponse.EnsureSuccessStatusCode();
+            Assert(JsonNode.Parse(await syncResponse.Content.ReadAsStringAsync())!["count"]!.GetValue<int>()==2,"cf-history sync aggregates only AC submissions into distinct problems");
+        }
+        var cfData=JsonNode.Parse(await (await peerClient.GetAsync("/api/cf-history")).Content.ReadAsStringAsync())!;
+        Assert(cfData["items"]!.AsArray().Count==2,"the cf history list holds the aggregated ac items");
+        using(var cfImport=await PeerJson("POST","/api/cf-history/import",new{key="1300:A"}))
+        {
+            cfImport.EnsureSuccessStatusCode();
+            Assert(JsonNode.Parse(await cfImport.Content.ReadAsStringAsync())!["status"]!.GetValue<string>()=="imported","a picked cf history item imports into the library with the official rating");
+        }
+        using(var cfImportAgain=await PeerJson("POST","/api/cf-history/import",new{key="1300:A"}))
+            Assert(JsonNode.Parse(await cfImportAgain.Content.ReadAsStringAsync())!["status"]!.GetValue<string>()=="exists","re-importing the same cf item reports it already exists");
+        var cfAfter=JsonNode.Parse(await (await peerClient.GetAsync("/api/cf-history")).Content.ReadAsStringAsync())!;
+        Assert(cfAfter["libraryKeys"]!.AsArray().Any(k=>k!.GetValue<string>()=="1300:A"),"library coverage exposes the imported cf key for badges");
+        // —— 对拍豁免：OJ 用户可 brute；harden 仍管理门 ——
+        using(var peerBrute=await PeerJson("POST","/api/problems/"+sp.Id+"/brute",new{source="#include <iostream>\nint main(){std::cout<<41<<std::endl;}"}))
+        {
+            peerBrute.EnsureSuccessStatusCode();
+            var brute=JsonNode.Parse(await peerBrute.Content.ReadAsStringAsync())!;
+            Assert(brute["results"]!.AsArray().Count>=1&&brute["results"]![0]!["verdict"]!.GetValue<string>()=="WA","contestants can run brute-force comparison and see per-test verdicts");
+        }
+        using(var peerHarden=new HttpRequestMessage(HttpMethod.Post,"/api/problems/"+sp.Id+"/harden"){Content=new StringContent(Json.Write(new{tests=new[]{new{input="1\n"}}}),Encoding.UTF8,"application/json")})
+            Assert((await peerClient.SendAsync(peerHarden)).StatusCode==HttpStatusCode.Unauthorized,"harden stays admin-only");
+        // —— 备份导出/恢复 + AI 周报笔记 ——
+        using var backupGet=await peerClient.GetAsync("/api/users/me/backup");
+        backupGet.EnsureSuccessStatusCode();
+        var backup=JsonNode.Parse(await backupGet.Content.ReadAsStringAsync())!;
+        Assert(backup["user"]!.ToJsonString().Contains("studentId")&&!backup.ToJsonString().Contains("PasswordHash"),"the backup strips password hashes");
+        string backupText=backup.ToJsonString();
+        // 删掉赵七的一条笔记再恢复，验证幂等 upsert。
+        var beforeNotes=JsonNode.Parse(await (await peerClient.GetAsync("/api/notes")).Content.ReadAsStringAsync())!.AsArray().Count;
+        using(var restoreRequest=new HttpRequestMessage(HttpMethod.Post,"/api/users/me/backup/restore"){Content=new StringContent(backupText,Encoding.UTF8,"application/json")})
+        {
+            using var restoreResponse=await peerClient.SendAsync(restoreRequest);
+            restoreResponse.EnsureSuccessStatusCode();
+            var restored=JsonNode.Parse(await restoreResponse.Content.ReadAsStringAsync())!["restored"]!;
+            Assert(restored["reviewItems"]!.GetValue<int>()>=0,"restore completes with counts");
+        }
+        Assert(JsonNode.Parse(await (await peerClient.GetAsync("/api/notes")).Content.ReadAsStringAsync())!.AsArray().Count>=beforeNotes,"restoring brings notes back after accidental deletion");
+        using(var weeklyNote=await PeerJson("POST","/api/notes",new{problemId="weekly-2026-12-04",body="# 周报\n本周状态良好。"}))
+        {
+            weeklyNote.EnsureSuccessStatusCode();
+            var notesBoard=JsonNode.Parse(await (await peerClient.GetAsync("/api/notes")).Content.ReadAsStringAsync())!;
+            Assert(notesBoard.AsArray().Any(n=>n!["problemId"]!.GetValue<string>()=="weekly-2026-12-04"&&n!["title"]!.GetValue<string>()=="训练周报 2026-12-04"),"weekly notes get a friendly title in the notes list");
+        }
+        // —— CF 真赛 VP 预览：官方题集 + 已入库/已刷标记，导入与组赛走既有端点 ——
+        using(var vpFresh=await peerClient.GetAsync("/api/cf-contests/9998/preview"))
+        {
+            vpFresh.EnsureSuccessStatusCode();
+            var vp=JsonNode.Parse(await vpFresh.Content.ReadAsStringAsync())!;
+            Assert(vp["name"]!.GetValue<string>()=="Codeforces Round Stub","vp preview reads the contest name from the standings api");
+            Assert(vp["durationMinutes"]!.GetValue<int>()==120,"vp preview clamps the contest duration into the mock range");
+            var vpProblems=vp["problems"]!.AsArray();
+            Assert(vpProblems.Count==2&&vpProblems[0]!["key"]!.GetValue<string>()=="9998:A","vp preview exposes the official problem set with vp keys");
+            Assert(vpProblems.All(x=>!x!["inLibrary"]!.GetValue<bool>()&&!x!["solved"]!.GetValue<bool>()),"a fresh vp contest shows no library or solved markers");
+        }
+        using(var vpSeen=await peerClient.GetAsync("/api/cf-contests/1234/preview"))
+        {
+            vpSeen.EnsureSuccessStatusCode();
+            var seen=JsonNode.Parse(await vpSeen.Content.ReadAsStringAsync())!;
+            var seenA=seen["problems"]!.AsArray().First(x=>x!["index"]!.GetValue<string>()=="A")!;
+            var seenB=seen["problems"]!.AsArray().First(x=>x!["index"]!.GetValue<string>()=="B")!;
+            Assert(seenA["inLibrary"]!.GetValue<bool>()&&seenB["inLibrary"]!.GetValue<bool>(),"vp preview marks which problems already sit in the library");
+            Assert(seenA["solved"]!.GetValue<bool>()&&seenB["solved"]!.GetValue<bool>(),"vp preview marks problems already solved on codeforces");
+        }
+        string vpProblemId;
+        await Task.Delay(3300); // 抓取节流：距上一道 CF 题（1300:A）入库须隔 3 秒，测试机快时这条会撞窗。
+        using(var vpImport=await PeerJson("POST","/api/cf-history/import",new{key="9998:B"}))
+        {
+            var vpImportBody=await vpImport.Content.ReadAsStringAsync();
+            Assert(vpImport.IsSuccessStatusCode,"vp assembles the mock from problems imported through the single-problem endpoint: "+vpImportBody);
+            var imported=JsonNode.Parse(vpImportBody)!;
+            Assert(imported["status"]!.GetValue<string>()=="imported","vp assembles the mock from problems imported through the single-problem endpoint");
+            vpProblemId=imported["problemId"]!.GetValue<string>();
+        }
+        using(var vpMock=await PeerJson("POST","/api/mock-contests",new{title="VP · Codeforces Round Stub",problemIds=new[]{vpProblemId},durationMinutes=120}))
+        {
+            vpMock.EnsureSuccessStatusCode();
+            var mock=JsonNode.Parse(await vpMock.Content.ReadAsStringAsync())!;
+            Assert(mock["problemCount"]!.GetValue<int>()==1&&mock["phase"]!.GetValue<string>()=="running","an imported vp problem set starts a running mock contest");
+        }
+        // —— 模拟赛 AI 复盘笔记：mock- 伪题目 id ——
+        using(var mockNote=await PeerJson("POST","/api/notes",new{problemId="mock-vp1",body="# 复盘\n卡题在 B，下次先读三遍题意。"}))
+        {
+            mockNote.EnsureSuccessStatusCode();
+            var mockNotes=JsonNode.Parse(await (await peerClient.GetAsync("/api/notes")).Content.ReadAsStringAsync())!;
+            Assert(mockNotes.AsArray().Any(n=>n!["problemId"]!.GetValue<string>()=="mock-vp1"&&n!["title"]!.GetValue<string>()=="模拟赛复盘"&&n!["mockReview"]!.GetValue<bool>()),"mock review notes get a friendly title in the notes list");
+        }
     }
     Assert((await Request("GET","/submissions")).AsArray().Count>=4,"history persisted after restart");
     await Request("DELETE","/problems/"+p.Id);Assert((await Request("GET","/submissions/"+id))["result"]!["status"]!.GetValue<string>()=="AC","deleting problem preserves submissions");

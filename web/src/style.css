@@ -3090,3 +3090,86 @@ tbody tr {
 .list-new input {
   flex:1
 }
+
+/* —— 模拟赛 / CF 历史导入 / 备份（个人向第二批） —— */
+.mock-create {
+  margin-top:14px
+}
+.mock-title-input {
+  max-width:260px
+}
+.mock-picked {
+  margin:8px 0;
+  display:flex;
+  flex-wrap:wrap;
+  gap:6px
+}
+.mock-pick-list {
+  max-height:260px
+}
+.kind-mock {
+  color:#7a4dbb;
+  border-color:#7a4dbb55
+}
+.brute-workspace {
+  display:flex;
+  flex-direction:column;
+  gap:10px;
+  overflow:auto;
+  padding:14px 16px
+}
+.brute-source {
+  min-height:200px;
+  font-size:13px
+}
+.brute-note {
+  padding:10px 12px;
+  border-radius:8px;
+  font-size:13px
+}
+.brute-note.brute-ok {
+  background:#eef6ea;
+  color:#3c6a34
+}
+.brute-note.brute-warn {
+  background:#faf1e4;
+  color:#8a5a1e
+}
+.cf-history-list {
+  max-height:300px
+}
+.cf-import-log {
+  display:flex;
+  flex-direction:column;
+  gap:2px;
+  font-size:12px
+}
+.backup-import-label {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  cursor:pointer
+}
+.cf-done {
+  margin-left:8px;
+  padding:1px 7px;
+  border:1px solid #2f7d3a55;
+  border-radius:999px;
+  background:#eef6ea;
+  color:#2f7d3a;
+  font-size:11px;
+  font-weight:600;
+  white-space:nowrap;
+  vertical-align:1px
+}
+.mock-ai-review {
+  margin-top:6px;
+  padding:12px 14px;
+  border:1px solid #dfe7df;
+  border-radius:10px;
+  background:#fafcf8
+}
+.mock-ai-review .markdown {
+  font-size:13.5px;
+  line-height:1.65
+}

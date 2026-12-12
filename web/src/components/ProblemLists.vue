@@ -1,11 +1,11 @@
 <script setup lang="ts">
 // 题单/收藏夹：个人自建练习清单。勾题进度由提交状态实时推导，不落库。
 import { computed, onMounted, ref } from 'vue';
-import { ChevronLeft, ChevronRight, ListChecks, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
+import { ChevronLeft, ChevronRight, ListChecks, Plus, RefreshCw, Timer, Trash2 } from 'lucide-vue-next';
 import { api } from '../client';
 import { modeInfo, ratingColor, type ListInfo, type ProblemSummary } from '../types';
 const props = defineProps<{ problems: ProblemSummary[]; solvedIds: string[]; attemptedIds?: string[]; loading?: boolean }>();
-const emit = defineEmits<{ (e: 'open-problem', id: string): void }>();
+const emit = defineEmits<{ (e: 'open-problem', id: string): void; (e: 'start-mock', list: { title: string; problemIds: string[] }): void }>();
 const lists = ref<ListInfo[]>([]), busy = ref(false), error = ref('');
 const current = ref<ListInfo>(), creating = ref(false), draftTitle = ref(''), draftDesc = ref('');
 const solved = computed(() => new Set(props.solvedIds));
@@ -64,7 +64,7 @@ const statusOf = (p: ProblemSummary) => solved.value.has(p.id) ? 'AC' : attempte
     </template>
 
     <template v-else>
-      <div class="page-heading"><div><div class="eyebrow">PROBLEM LIST</div><h1>{{ current.title }}</h1><p class="muted">{{ current.description || '自建题单' }} · {{ progressOf(current) }} / {{ current.count }} 已通过</p></div><div class="heading-actions"><button class="button secondary" @click="current = undefined"><ChevronLeft :size="15" />返回题单列表</button><button class="button secondary" @click="remove(current)"><Trash2 :size="15" />删除题单</button></div></div>
+      <div class="page-heading"><div><div class="eyebrow">PROBLEM LIST</div><h1>{{ current.title }}</h1><p class="muted">{{ current.description || '自建题单' }} · {{ progressOf(current) }} / {{ current.count }} 已通过</p></div><div class="heading-actions"><button v-if="current.problemIds.length" class="button primary" :title="'把整个题单带进模拟赛考场（' + current.problemIds.length + ' 题）'" @click="emit('start-mock', { title: current.title, problemIds: current.problemIds })"><Timer :size="15" />开模拟赛</button><button class="button secondary" @click="current = undefined"><ChevronLeft :size="15" />返回题单列表</button><button class="button secondary" @click="remove(current)"><Trash2 :size="15" />删除题单</button></div></div>
       <div class="table-wrap compact"><table><thead><tr><th>#</th><th>题目</th><th>难度</th><th>类型</th><th>状态</th><th></th></tr></thead><tbody>
         <tr v-for="(p, i) in rows" :key="p.id" tabindex="0" @keydown.enter="emit('open-problem', p.id)" @click="emit('open-problem', p.id)">
           <td><span class="problem-index">{{ String(i + 1).padStart(2, '0') }}</span></td>

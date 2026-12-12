@@ -17,12 +17,21 @@ export interface UserHonorRow { id: string; honorId: string; contestId?: string 
 // —— 个人训练：站点特性 / 错题本与复习 / 题目笔记 / 题单 ——
 export interface FeatureInfo { personalMode: boolean; siteTitle: string; canRegister: boolean }
 export interface ReviewLogEntryView { at: string; result: string; stage: number }
-export interface ReviewItemView { id: string; problemId: string; status: 'active' | 'mastered'; title: string; rating: number; nextDueAt: string; stageIndex: number; reviewCount: number; lastReviewedAt: string | null; lastResult: string | null; due: boolean; masteredAt?: string | null; log?: ReviewLogEntryView[] }
+export interface ReviewItemView { id: string; problemId: string; status: 'active' | 'mastered'; title: string; rating: number; nextDueAt: string; stageIndex: number; reviewCount: number; lastReviewedAt: string | null; lastResult: string | null; due: boolean; reasons?: string[]; masteredAt?: string | null; log?: ReviewLogEntryView[] }
 export interface ReviewSuggestion { problemId: string; title: string; rating: number; attempts: number; lastStatus: string }
-export interface ReviewStats { activeCount: number; masteredCount: number; totalReviews: number; stageCounts: number[]; passRateByStage: { stage: number; reviews: number; accepted: number; rate: number }[] }
-export interface ReviewData { due: ReviewItemView[]; upcoming: ReviewItemView[]; mastered: ReviewItemView[]; suggestions: ReviewSuggestion[]; stats: ReviewStats }
-export interface NoteView { id: string; problemId: string; title: string; body: string; createdAt: string; updatedAt: string }
+export interface ReviewStats { activeCount: number; masteredCount: number; totalReviews: number; stageCounts: number[]; passRateByStage: { stage: number; reviews: number; accepted: number; rate: number }[]; reasonCounts?: Record<string, number> }
+export interface ReviewData { due: ReviewItemView[]; upcoming: ReviewItemView[]; mastered: ReviewItemView[]; suggestions: ReviewSuggestion[]; errorReasons?: string[]; stats: ReviewStats }
+export interface NoteView { id: string; problemId: string; title: string; body: string; createdAt: string; updatedAt: string; weekly?: boolean; mockReview?: boolean }
 export interface ListInfo { id: string; title: string; description: string; problemIds: string[]; count: number; createdAt: string; updatedAt: string }
+// —— 个人模拟赛 / CF AC 历史 ——
+export interface MockInfo { id: string; title: string; problemIds: string[]; problemCount: number; startsAt: string | null; endsAt: string | null; durationMinutes: number; phase: ContestPhase; solved: number; penalty: number }
+export interface MockSummaryProblem { problemId: string; label: string; title: string; rating: number; attempts: number; accepted: boolean; acMinute: number | null; lastStatus: string; verdicts: string[] }
+export interface MockSummary { id: string; title: string; startsAt: string | null; endsAt: string | null; durationMinutes: number; solved: number; problemCount: number; penalty: number; perProblem: MockSummaryProblem[] }
+export interface CfAcItemView { userId: string; key: string; name: string; contestId: number; index: string; rating: number | null; acCount: number; lastAcAt: string }
+export interface CfHistoryData { items: CfAcItemView[]; libraryKeys: string[] }
+// —— CF 真赛一键 VP：官方题集预览（纯 API 不抓页面；逐题走 cf-history/import 后组装模拟赛） ——
+export interface CfContestPreviewProblem { key: string; index: string; name: string; rating: number; inLibrary: boolean; solved: boolean }
+export interface CfContestPreview { contestId: number; name: string; durationMinutes: number; problems: CfContestPreviewProblem[] }
 // —— 回解（contest-review）本地联动桥 ——
 export interface BridgeStatus { configured: boolean; url?: string | null; connected: boolean; lastCheckAt: string | null; lastSyncAt: string | null; lastError: string | null; planDate: string | null; autoComplete: boolean; judgeToken: string; listTitle: string }
 export interface BridgePlanItem { key: string; source: string; kind: string; importable: boolean; problemId: string | null; name: string; rating: number; phase: string; completed: boolean; attempted: boolean; url: string; reason: string }
@@ -50,9 +59,9 @@ export const siteTier = (rating: number | null | undefined): SiteTier =>
   : rating < 2100 ? { name: '大师', icon: '🔥', color: '#ff8c00' }
   : { name: '王者', icon: '👑', color: '#ff0000' };
 export type ContestPhase = 'open' | 'upcoming' | 'running' | 'finished';
-export type ContestKind = 'formal' | 'monthly' | 'fun' | 'training';
+export type ContestKind = 'formal' | 'monthly' | 'fun' | 'training' | 'mock';
 export const contestKinds: ContestKind[] = ['formal', 'monthly', 'fun', 'training'];
-export const kindLabel = (kind: ContestKind | string) => ({ formal: '正赛', monthly: '月赛', fun: '娱乐赛', training: '训练赛' } as Record<string, string>)[kind] ?? kind;
+export const kindLabel = (kind: ContestKind | string) => ({ formal: '正赛', monthly: '月赛', fun: '娱乐赛', training: '训练赛', mock: '模拟赛' } as Record<string, string>)[kind] ?? kind;
 export interface ContestInfo { kind?: ContestKind; id: string; title: string; count: number; problemCount?: number; freezeMinutes?: number; freezeRule?: string; problemIds: string[]; startsAt: string | null; endsAt: string | null; rated: boolean; settled: boolean; phase: ContestPhase; hasDescription?: boolean; setterCount?: number; testerCount?: number; description?: string | null; labels?: Record<string, string> | null; setterIds?: string[] | null; testerIds?: string[] | null }
 export interface ContestPerson { userId: string; name: string; studentId: string }
 export interface ContestProblem { problemId: string; label: string; title: string; mode: Mode; rating: number; published: boolean; authorName: string; solvedBy: number; firstBlood?: { name: string } | null }

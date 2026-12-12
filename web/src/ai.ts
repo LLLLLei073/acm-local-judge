@@ -128,8 +128,8 @@ function describe(p: Problem): string {
   ].filter(Boolean).join('\n');
 }
 
-// 纯文本补全：结构化之外的通用出口（翻译 / 标程起草 / 测试连接）。
-async function completeText(temperature: number, system: string, prompt: string, maxOutputTokens = 8192): Promise<string> {
+// 纯文本补全：结构化之外的通用出口（翻译 / 标程起草 / 测试连接 / AI 周报）。
+export async function completeText(temperature: number, system: string, prompt: string, maxOutputTokens = 8192): Promise<string> {
   const model = getModel(temperature, maxOutputTokens);
   const res = await generateText({ model, system, prompt, temperature, maxOutputTokens });
   return res.text.trim();

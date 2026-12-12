@@ -95,9 +95,10 @@ public static class HonorsAuto
 
     // 一血：按「比赛 × 题目」作用域——只有某场比赛时间窗内该题的首个 AC 才是这场比赛这道题的首杀。
     // 标识只在该场比赛内展示（比赛主页/比赛内题目页），出了这场比赛就不是首杀；非赛时练习 AC 不参与。
-    // 比赛无时间窗（长期开放练习赛）不产生一血。
+    // 比赛无时间窗（长期开放练习赛）不产生一血；个人模拟赛（mock）是单人 VP，一血没有比较意义，同样不发。
     public static Submission? FirstBlood(Store store, Contest contest, string problemId)
     {
+        if (contest.Kind == "mock") return null;
         if (contest.StartsAt is not { } from || contest.EndsAt is not { } to) return null;
         return store.AllSubmissions()
             .Where(x => x.ProblemId == problemId && x.UserId != null && x.Status == "AC"

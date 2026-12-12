@@ -22,11 +22,12 @@ public record Contest
     // 封榜规则：icpc = 结束前 N 分钟统一封榜（默认）；ccpc = 题号随「AC≥50 或 ≥20% 参赛选手做出」
     // 逐步揭晓、封榜固定为结束前 60 分钟且封榜后显示所有题号（判定仍隐藏）。
     public string FreezeRule { get; set; } = "icpc";
-    // 比赛类型：formal 正赛（默认，ICPC 全功能）/ monthly 月赛 / fun 娱乐赛 / training 训练赛。
+    // 比赛类型：formal 正赛（默认，ICPC 全功能）/ monthly 月赛 / fun 娱乐赛 / training 训练赛 /
+    // mock 个人模拟赛（VP：由 /api/mock-contests 创建，赛后总结制——强制不计 rating、不发一血、不进公共列表）。
     // 娱乐赛与训练赛不计 rating；训练赛不提供排行榜。呈现按类型着色。
     public string Kind { get; set; } = "formal";
 
-    public static readonly string[] Kinds = ["formal", "monthly", "fun", "training"];
+    public static readonly string[] Kinds = ["formal", "monthly", "fun", "training", "mock"];
     public DateTimeOffset? StartsAt { get; set; }
     public DateTimeOffset? EndsAt { get; set; }
     public bool Rated { get; set; }
@@ -55,11 +56,12 @@ public record Contest
         if (EndsAt != null && StartsAt == null) throw new InvalidDataException("设置了结束时间但没有开始时间");
         if (StartsAt != null && EndsAt != null && EndsAt <= StartsAt) throw new InvalidDataException("结束时间必须晚于开始时间");
         if (FreezeMinutes is < 0 or > 240) throw new InvalidDataException("封榜时长应为 0–240 分钟（0 = 不封榜）");
-        // 类型规范化：未知类型拒绝；娱乐赛与训练赛不计 rating；训练赛不提供排行榜（无封榜意义）。
+        // 类型规范化：未知类型拒绝；娱乐赛/训练赛/个人模拟赛不计 rating；训练赛不提供排行榜（无封榜意义）。
         Kind = (Kind ?? "formal").Trim().ToLowerInvariant();
-        if (!Kinds.Contains(Kind)) throw new InvalidDataException("未知比赛类型：应为 正赛 / 月赛 / 娱乐赛 / 训练赛");
-        if (Kind is "fun" or "training") Rated = false;
+        if (!Kinds.Contains(Kind)) throw new InvalidDataException("未知比赛类型：应为 正赛 / 月赛 / 娱乐赛 / 训练赛 / 模拟赛");
+        if (Kind is "fun" or "training" or "mock") Rated = false;
         if (Kind == "training") FreezeMinutes = 0;
+        if (Kind == "mock") FreezeMinutes = 0;
         // 封榜规则规范化：ccpc 固定结束前 60 分钟封榜（封榜后显示所有题号）。
         FreezeRule = (FreezeRule ?? "icpc").Trim().ToLowerInvariant();
         if (FreezeRule is not ("icpc" or "ccpc")) throw new InvalidDataException("未知封榜规则：应为 ICPC 规则 或 CCPC 规则");

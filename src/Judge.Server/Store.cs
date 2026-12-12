@@ -4,6 +4,8 @@ using Microsoft.Data.Sqlite;
 namespace Judge.Server;
 
 public record Submission(string Id, string ProblemId, string Title, JudgeMode Mode, string Status, DateTimeOffset CreatedAt, string? UserId = null);
+// CF AC 历史清单条目（同步自 user.status 公开 API）：Key = contestId:index，与题库 CF{key} 标签对齐。
+public record CfAcRecord(string UserId, string Key, string Name, int ContestId, string Index, int? Rating, int AcCount, DateTimeOffset LastAcAt);
 public sealed class Store
 {
     public string Root { get; }
@@ -13,7 +15,7 @@ public sealed class Store
     {
         Root = root; Data = data; Directory.CreateDirectory(data);
         using var db = Open(); using var command = db.CreateCommand();
-        command.CommandText = "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS problems(id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, problemId TEXT NOT NULL, title TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL, createdAt TEXT NOT NULL, userId TEXT); CREATE TABLE IF NOT EXISTS contests(id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, studentId TEXT NOT NULL UNIQUE COLLATE NOCASE, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS ratings(id TEXT PRIMARY KEY, userId TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS clarifications(id TEXT PRIMARY KEY, contestId TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS honors(id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS userHonors(id TEXT PRIMARY KEY, userId TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sanctions(id TEXT PRIMARY KEY, userId TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS daily(id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY, userId TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS reviewItems(id TEXT PRIMARY KEY, userId TEXT NOT NULL, problemId TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY, userId TEXT NOT NULL, problemId TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS lists(id TEXT PRIMARY KEY, userId TEXT NOT NULL, body TEXT NOT NULL);";
+        command.CommandText = "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS problems(id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, problemId TEXT NOT NULL, title TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL, createdAt TEXT NOT NULL, userId TEXT); CREATE TABLE IF NOT EXISTS contests(id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, studentId TEXT NOT NULL UNIQUE COLLATE NOCASE, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS ratings(id TEXT PRIMARY KEY, userId TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS clarifications(id TEXT PRIMARY KEY, contestId TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS honors(id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS userHonors(id TEXT PRIMARY KEY, userId TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sanctions(id TEXT PRIMARY KEY, userId TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS daily(id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY, userId TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS reviewItems(id TEXT PRIMARY KEY, userId TEXT NOT NULL, problemId TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY, userId TEXT NOT NULL, problemId TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS lists(id TEXT PRIMARY KEY, userId TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS cfAc(id TEXT PRIMARY KEY, userId TEXT NOT NULL, body TEXT NOT NULL);";
         command.ExecuteNonQuery();
         command.CommandText = "UPDATE submissions SET status='Interrupted' WHERE status IN ('Queued','Compiling','Running')"; command.ExecuteNonQuery();
         // Databases from before the user system lack the author column; add it in place (existing
@@ -491,6 +493,27 @@ public sealed class Store
     {
         using var db = Open(); using var cmd = db.CreateCommand(); cmd.CommandText = "DELETE FROM lists WHERE id=$id"; cmd.Parameters.AddWithValue("$id", id);
         return cmd.ExecuteNonQuery() > 0;
+    }
+    // —— CF AC 历史清单：每用户每题一条（id = userId:key，同步全量刷新 = 清空重写，单条 upsert 幂等） ——
+    public List<CfAcRecord> CfAcItems(string userId)
+    {
+        using var db = Open(); using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT body FROM cfAc WHERE userId=$uid ORDER BY rowid DESC";
+        cmd.Parameters.AddWithValue("$uid", userId);
+        using var r = cmd.ExecuteReader(); var list = new List<CfAcRecord>(); while (r.Read()) list.Add(Json.Read<CfAcRecord>(r.GetString(0))); return list;
+    }
+    public void SaveCfAc(CfAcRecord record)
+    {
+        using var db = Open(); using var cmd = db.CreateCommand();
+        cmd.CommandText = "INSERT INTO cfAc(id,userId,body) VALUES($id,$uid,$body) ON CONFLICT(id) DO UPDATE SET body=excluded.body";
+        cmd.Parameters.AddWithValue("$id", record.UserId + ":" + record.Key); cmd.Parameters.AddWithValue("$uid", record.UserId); cmd.Parameters.AddWithValue("$body", Json.Write(record));
+        cmd.ExecuteNonQuery();
+    }
+    public void ClearCfAc(string userId)
+    {
+        using var db = Open(); using var cmd = db.CreateCommand();
+        cmd.CommandText = "DELETE FROM cfAc WHERE userId=$uid"; cmd.Parameters.AddWithValue("$uid", userId);
+        cmd.ExecuteNonQuery();
     }
     public string SubmissionDir(string id)
     {

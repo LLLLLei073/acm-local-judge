@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 错题本：今日到期 / 稍后复习 / 建议加入 / 已掌握存档 + 全部题目笔记。
 // 复习数据来自 GET /api/review（父组件持有并触发刷新）；笔记来自 GET /api/notes，本组件自取。
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { BookOpen, NotebookPen, Play, RefreshCw, Check, X, Plus, Archive, ChevronDown, ChevronRight } from 'lucide-vue-next';
 import { api } from '../client';
 import { marked } from 'marked';
@@ -22,13 +22,20 @@ watch(tab, v => { if (v === 'notes' && !notesLoaded.value) loadNotes(); });
 const renderedNote = (n: NoteView) => DOMPurify.sanitize(marked.parse(normalizeMathDelimiters(n.body)) as string);
 // —— 复习动作 ——
 const expanded = ref<string>();
+// 错因标注草稿（按条目暂存，登记时随 AC/WA 一起提交）。
+const reasonDraft = ref<Record<string, string[]>>({});
+const errorReasons = computed(() => props.data?.errorReasons ?? ['看错题意', '贪快没想清', '算法不会', '实现bug', '边界没卡', '其他']);
+const toggleReason = (id: string, reason: string) => {
+  const picked = reasonDraft.value[id] ?? [];
+  reasonDraft.value[id] = picked.includes(reason) ? picked.filter(r => r !== reason) : [...picked, reason];
+};
 const dueLabel = (item: ReviewItemView) => {
   const days = Math.floor((Date.now() - new Date(item.nextDueAt).getTime()) / 86400000);
   return days >= 1 ? `逾期 ${days} 天` : '今日到期';
 };
 const lastResultChip = (item: ReviewItemView) => item.lastResult === 'AC' ? { text: '上次 AC', cls: 'success' } : item.lastResult === 'WA' ? { text: '上次 WA', cls: 'failed' } : { text: '未登记', cls: '' };
 async function register(item: ReviewItemView, result: 'AC' | 'WA') {
-  await api(`/review/${item.id}/review`, { method: 'POST', body: JSON.stringify({ result }) });
+  await api(`/review/${item.id}/review`, { method: 'POST', body: JSON.stringify({ result, reasons: reasonDraft.value[item.id] ?? item.reasons ?? [] }) });
   emit('refresh');
 }
 async function removeItem(item: ReviewItemView) {
@@ -57,12 +64,19 @@ const stageRate = (stage: number) => props.data?.stats.passRateByStage.find(p =>
         <div class="review-stat"><b>{{ data.stats.masteredCount }}</b><span>已掌握</span></div>
         <div class="review-stat"><b>{{ data.stats.totalReviews }}</b><span>总复习次数</span></div>
         <div class="review-stat review-funnel"><span class="muted">阶段分布</span><span v-for="(n, i) in data.stats.stageCounts" :key="i" class="chip" :title="'第 ' + (i + 1) + ' 轮间隔 · 通过率 ' + (stageRate(i)?.rate ?? 0) + '%'">第 {{ i + 1 }} 轮 {{ n }}</span></div>
+        <div v-if="data.stats.reasonCounts && Object.keys(data.stats.reasonCounts).length" class="review-reason-stats">
+          <div v-for="(count, reason) in data.stats.reasonCounts" :key="reason" class="stat-row">
+            <span class="stat-label">{{ reason }}</span>
+            <span class="stat-bar"><span class="stat-fill" :style="{width: count * 100 / Math.max(1, ...Object.values(data.stats.reasonCounts)) + '%', background: '#b3573a'}"></span></span>
+            <b class="stat-count">{{ count }}</b>
+          </div>
+        </div>
       </section>
       <section class="work-panel review-section">
         <div class="section-toolbar"><h3><RefreshCw :size="15" /> 今日到期 · {{ data?.due.length ?? 0 }}</h3><span class="chip">间隔 1 / 2 / 4 / 7 / 15 天</span></div>
         <div v-for="item in (data?.due ?? [])" :key="item.id" class="review-row" :class="{expanded: expanded === item.id}">
           <span class="chip due-chip">{{ dueLabel(item) }}</span>
-          <button class="review-title" @click="emit('open-problem', item.problemId)"><strong>{{ item.title }}</strong><small class="muted">第 {{ item.stageIndex + 1 }} 轮 / 5 · 复习 {{ item.reviewCount }} 次 · {{ lastResultChip(item).text }}</small></button>
+          <button class="review-title" @click="emit('open-problem', item.problemId)"><strong>{{ item.title }}</strong><small class="muted">第 {{ item.stageIndex + 1 }} 轮 / 5 · 复习 {{ item.reviewCount }} 次 · {{ lastResultChip(item).text }}</small><span v-if="item.reasons?.length" class="muted">错因：{{ item.reasons.join('、') }}</span></button>
           <b class="rating-cell" :style="{color: ratingColor(item.rating)}">{{ item.rating || '—' }}</b>
           <div class="review-actions">
             <button class="button primary" @click="emit('open-problem', item.problemId)"><Play :size="13" />去做题</button>
@@ -72,6 +86,7 @@ const stageRate = (stage: number) => props.data?.stats.passRateByStage.find(p =>
             <button class="icon-btn" aria-label="移出错题本" @click="removeItem(item)"><X :size="15" /></button>
           </div>
           <div v-if="expanded === item.id" class="review-log"><span class="muted">复习历史：</span><span v-for="(l, i) in (item.log ?? [])" :key="i" class="chip" :class="l.result === 'AC' ? 'log-ac' : 'log-wa'">{{ new Date(l.at).toLocaleDateString('zh-CN') }} 第 {{ l.stage + 1 }} 轮 {{ l.result }}</span><span v-if="!(item.log ?? []).length" class="muted">暂无记录</span></div>
+          <div v-if="expanded === item.id" class="review-reasons"><span class="muted">错因（可多选，随下次登记提交）：</span><button v-for="r in errorReasons" :key="r" class="chip reason-chip" :class="{on: (reasonDraft[item.id] ?? item.reasons ?? []).includes(r)}" @click.stop="toggleReason(item.id, r)">{{ r }}</button></div>
         </div>
         <p v-if="data && !data.due.length" class="muted empty-small">今天没有到期的复习。做完 AC 的题会自动顺延。</p>
         <p v-else-if="!data && loading" class="muted empty-small"><RefreshCw :size="14" class="spin" /> 正在载入错题本…</p>
@@ -147,6 +162,10 @@ const stageRate = (stage: number) => props.data?.stats.passRateByStage.find(p =>
 .log-wa { color: #b3573a; border-color: #b3573a55; }
 .due-chip { color: #d97a1a; border-color: #d97a1a55; }
 .mastered-chip { color: #3c8a3c; border-color: #3c8a3c55; }
+.review-reasons { width: 100%; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 12px; }
+.reason-chip { cursor: pointer; color: #829087; }
+.reason-chip.on { color: #1e5ea8; border-color: #1e5ea866; background: #e8f0fa; }
+.review-reason-stats { width: 100%; display: flex; flex-direction: column; gap: 2px; }
 .note-card { border-top: 1px solid #e6ebe2; padding: 10px 0; }
 .note-card:first-of-type { border-top: none; }
 .note-head { width: 100%; display: flex; align-items: baseline; gap: 12px; background: none; border: none; color: inherit; cursor: pointer; padding: 0; text-align: left; }
