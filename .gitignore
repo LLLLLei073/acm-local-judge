@@ -16,11 +16,10 @@ data/
 *.sqlite3
 .vs/
 .idea/
+*.bak
 
-# Mimosa 安全插件内部状态（策略文件除外，它是项目安全模型文档）
-.mimosa/*
-!.mimosa/security-policy.json
-# Mimosa 安全插件内部状态（根目录策略文件除外，它是项目安全模型文档）
-.mimosa/*
-!.mimosa/security-policy.json
-**/.mimosa/
+# ZCode 会话产物（计划文件等）是本地工作状态，不入库
+.zcode/
+
+# Mimosa 安全插件内部状态，不入库
+.mimosa/

@@ -41,3 +41,52 @@
 ## 已知边界（如实声明）
 
 沙箱以资源限制与进程树管理为目标，面向校队/班级等可信群体；不承诺对抗定向恶意代码（README「边界」一节同此声明）。账号体系覆盖身份区分：注册开放、无邮箱验证，不承诺抵御公网定向攻击。HTTPS 由前置反向代理终结。
+
+## 项目级安全策略摘要
+
+以下内容由原 `.mimosa/security-policy.json` 改写并入本文件，作为仓库内可读的安全策略基线。
+
+### 受保护资产
+
+- 题库与测试数据（`data/problems`）
+- 提交源码与评测结果（`data/submissions`）
+- SQLite 数据库（`data/judge.db`，含 users 表）
+- 访问令牌与会话签名密钥（`data/settings.json`）
+
+### 攻击者可控输入
+
+- 选手提交的 C++ 源码（≤1 MiB，仅在受限沙箱会话内编译执行）
+- 题目包 ZIP（≤64 MiB，导入前做路径穿越 / 绝对路径 / 解压炸弹校验）
+- 测试数据（≤60 MiB，名称经正则与保留设备名校验）
+- 注册与登录表单（学号 / 姓名 / 邮箱 / 密码，正则与长度校验，口令只存 PBKDF2 哈希）
+
+### 信任边界
+
+- 选手浏览器 → 反向代理 → 服务端 API：管理 API 一律令牌；选手 API 需 HMAC 签名的注册用户会话 Cookie
+- 服务端 → 独立 Worker 进程：`request.json` 不可变快照 + 父进程看门狗 + cancel 哨兵
+- Worker → 沙箱会话：Windows Job Objects / Linux rlimit+cgroups v2，整树击杀
+- 服务端 → `codeforces.com` 公开 `user.info` API：仅 CF 绑定验证与 rating 刷新；测试经 `ACM_CF_API` 指向本地桩
+
+### 安全不变量
+
+- 选手代码只在受限会话内运行：进程数 / 内存 / CPU / 墙钟 / 输出限额，超限整树击杀
+- 管理 API（题目 / 比赛 / 用户列表 / 设置 / 导出 / 重评）无条件要求管理员令牌
+- 选手端题目详情经 `PublicViews` 脱敏：答案、判题器源码、通信流程期望值不下发
+- 口令仅存 PBKDF2-SHA256 哈希且永不下发；会话为 HMAC 签名 Cookie；榜单匿名是展示层脱敏，邮箱不进榜单
+
+### 边界与豁免说明
+
+- 编译器路径由管理员在设置页配置（服务端校验绝对路径与存在性），属可信部署配置而非攻击者输入
+- `ACM_ROOT` / `ACM_DATA` 为服务器部署环境变量，非 HTTP 可达输入
+- 提交按注册用户归属（`submissions.userId`）；排行榜匿名由用户自主切换，属展示层约定（`data.requireOwnerScope=false` 指扫描工具无需按属主过滤数据文件）
+- Worker 的 `request.json` 路径由服务端进程构造（GUID 目录 + 固定文件名），非外部输入
+- CF 绑定的出网目标固定为 `codeforces.com` 的公开只读接口；自动化测试用本地 HTTP 桩替代真实外呼
+
+### 策略参数
+
+| 范畴 | 规则 |
+|---|---|
+| 网络 | 仅允许 `https:`；禁止访问私有网段；不跟随重定向（`maxRedirects = 0`） |
+| 命令 | 禁止 shell；仅允许 `dotnet`、`g++`、`gcc`、`setsid`、`unshare`、`solution(.exe)`、`checker(.exe)`、`interactor(.exe)`、`manager(.exe)` |
+| 路径 | 允许写入根为 `data`、`artifacts`；路径拼接要求使用基名（`requireBasename = true`） |
+| 数据查询 | 允许排序字段仅 `createdAt`；`requireOwnerScope = false`（匿名排行榜为展示层约定） |
