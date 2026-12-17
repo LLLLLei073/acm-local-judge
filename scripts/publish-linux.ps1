@@ -1,5 +1,5 @@
 # Cross-publish the judge server + worker for linux-x64 and pack a VPS deploy bundle.
-# Output: artifacts/vps-bundle.tar.gz  (artifacts/server, artifacts/worker, wwwroot, toolkit, deploy)
+# Output: artifacts/vps-bundle.tar.gz  (artifacts/server, artifacts/worker, web/dist, toolkit, deploy)
 # NOTE: kept pure ASCII on purpose (PowerShell 5.1 mis-reads BOM-less UTF-8 Chinese .ps1 files).
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
@@ -46,8 +46,10 @@ try {
     }
 } finally { Pop-Location }
 
-# 3) The server serves the SPA from <content-root>/wwwroot (systemd WorkingDirectory=/opt/acm-judge).
-Copy-Item -Recurse -Force web/dist artifacts/vps-bundle/wwwroot
+# 3) The server serves the SPA from <content-root>/web/dist (Program.cs WebRootPath; systemd
+#    WorkingDirectory=/opt/acm-judge), so the bundle must keep the web/dist layout.
+New-Item -ItemType Directory -Force -Path artifacts/vps-bundle/web | Out-Null
+Copy-Item -Recurse -Force web/dist artifacts/vps-bundle/web
 
 # 4) Judging toolkit (testlib.h etc., used by checker/interactor compilation) and unit files.
 Copy-Item -Recurse -Force toolkit artifacts/vps-bundle/toolkit

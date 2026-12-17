@@ -3,9 +3,10 @@
 // 今日训练推荐：父组件传入题库与掌握数据，由 trainingPlan 纯函数在本地计算（同一天同一结果）。
 import { computed, onMounted, ref } from 'vue';
 import { CalendarDays, Flame, Target, Award, Play, RefreshCw, Medal, Compass } from 'lucide-vue-next';
-import { api } from '../client';
+import { api, features } from '../client';
 import { modeInfo, ratingColor, type ActivityData, type ProblemSummary } from '../types';
 import { trainingPlan, type PlanPick } from '../domain/trainingPlan';
+import { siteDate, siteDay } from '../domain/siteClock';
 const props = defineProps<{ problems?: Pick<ProblemSummary, 'id' | 'title' | 'rating' | 'tags'>[]; solvedIds?: string[]; reviewDueProblemId?: string }>();
 const emit = defineEmits<{ (e: 'open-problem', id: string): void }>();
 const data = ref<ActivityData>(), busy = ref(false), error = ref('');
@@ -15,12 +16,12 @@ async function load() {
 }
 onMounted(load);
 const picks = computed<PlanPick[]>(() => props.problems?.length
-  ? trainingPlan({ problems: props.problems, solvedIds: props.solvedIds ?? [], reviewProblemId: props.reviewDueProblemId, date: new Date().toISOString().slice(0, 10) })
+  ? trainingPlan({ problems: props.problems, solvedIds: props.solvedIds ?? [], reviewProblemId: props.reviewDueProblemId, date: siteDate(new Date(), features.value.tzOffsetMinutes) })
   : []);
-// 打卡日历：与 activity 端点同为 UTC 日期口径（toISOString），取最近 30 天升序。
+// 打卡日历：与 activity 端点同为站点时区的自然日（偏移量来自 /api/features），取最近 30 天升序。
 const days = computed(() => {
   const out: { date: string; label: number }[] = [];
-  for (let i = 29; i >= 0; i--) { const d = new Date(Date.now() - i * 86400000); out.push({ date: d.toISOString().slice(0, 10), label: d.getUTCDate() }); }
+  for (let i = 29; i >= 0; i--) out.push(siteDay(new Date(), i, features.value.tzOffsetMinutes));
   return out;
 });
 const dayMap = computed(() => new Map((data.value?.activeDays ?? []).map(d => [d.date, d])));

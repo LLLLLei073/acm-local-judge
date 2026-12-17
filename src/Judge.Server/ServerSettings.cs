@@ -8,18 +8,60 @@ public static class ServerSettings
     public const int DefaultParallelism = 2;
     public const int MaxParallelism = 8;
     public const string CookieName = "acm_access";
+    // The documented Windows setup; other machines fall back to a g++.exe found on PATH.
+    private const string WindowsCompiler = @"D:\mingw64\bin\g++.exe";
 
-    public static Dictionary<string, string> Read(string data)
+    // Parsed settings.json with its file stamp. The middleware consults AllowedHosts on every
+    // request and the judge queue polls Parallelism while saturated, so the file is re-read only
+    // when its (write time, length) changed. That keeps direct writes from other processes (tests,
+    // ops scripts) visible without a disk read per request.
+    private static readonly object Gate = new();
+    private static IReadOnlyDictionary<string, string> cache = new Dictionary<string, string>();
+    private static string cachePath = "";
+    private static long cacheWrite, cacheLength;
+
+    public static IReadOnlyDictionary<string, string> Read(string data)
     {
         var path = Path.Combine(data, "settings.json");
-        return File.Exists(path) ? Json.Read<Dictionary<string, string>>(File.ReadAllText(path)) : [];
+        bool exists; long write = 0, length = 0;
+        try { var info = new FileInfo(path); exists = info.Exists; if (exists) { write = info.LastWriteTimeUtc.Ticks; length = info.Length; } }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { exists = false; }
+        lock (Gate)
+        {
+            if (cachePath == path && cacheWrite == write && cacheLength == length) return cache;
+            cache = exists ? Json.Read<Dictionary<string, string>>(File.ReadAllText(path)) : new Dictionary<string, string>();
+            cachePath = path; cacheWrite = write; cacheLength = length;
+            return cache;
+        }
     }
 
     private static void Merge(string data, params KeyValuePair<string, string>[] values)
     {
-        var settings = Read(data);
-        foreach (var (key, value) in values) settings[key] = value;
-        File.WriteAllText(Path.Combine(data, "settings.json"), Json.Write(settings));
+        var path = Path.Combine(data, "settings.json");
+        lock (Gate)
+        {
+            var settings = File.Exists(path) ? Json.Read<Dictionary<string, string>>(File.ReadAllText(path)) : [];
+            foreach (var (key, value) in values) settings[key] = value;
+            // Temp file + replace: settings.json holds the admin token and the session secret, and a
+            // reader must never observe a half-written copy.
+            var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.WriteAllText(tmp, Json.Write(settings));
+            try { Replace(tmp, path); }
+            finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch (IOException) { } }
+            cachePath = "";
+        }
+    }
+
+    // File.Move(overwrite) is atomic on Linux. On Windows the destination can be briefly locked by a
+    // concurrent reader, so the swap is retried before it is reported (same pattern as the Worker's
+    // result.json).
+    private static void Replace(string tmp, string path)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try { File.Move(tmp, path, true); return; }
+            catch (Exception ex) when (attempt < 20 && ex is IOException or UnauthorizedAccessException) { Thread.Sleep(25); }
+        }
     }
 
     public static string Compiler(string data)
@@ -28,7 +70,22 @@ public static class ServerSettings
         if (settings.TryGetValue("compiler", out var path) && path.Length > 0) return path;
         return Environment.GetEnvironmentVariable("ACM_COMPILER") ?? DefaultCompiler();
     }
-    public static string DefaultCompiler() => OperatingSystem.IsWindows() ? @"D:\mingw64\bin\g++.exe" : "/usr/bin/g++";
+    public static string DefaultCompiler()
+    {
+        if (!OperatingSystem.IsWindows()) return "/usr/bin/g++";
+        if (File.Exists(WindowsCompiler)) return WindowsCompiler;
+        return OnPath("g++.exe") ?? WindowsCompiler;
+    }
+    private static string? OnPath(string fileName)
+    {
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string candidate;
+            try { candidate = Path.Combine(dir, fileName); } catch (ArgumentException) { continue; }
+            if (File.Exists(candidate)) return candidate;
+        }
+        return null;
+    }
 
     public static int Parallelism(string data)
     {
@@ -39,13 +96,18 @@ public static class ServerSettings
 
     // The access token gates management APIs. ACM_TOKEN explicitly overrides; otherwise the
     // token is minted once, persisted and printed at startup.
-    public static string Token(string data)
+    public static string Token(string data) => Token(data, out _);
+    // minted reports that this call generated and persisted the token (first boot). The caller
+    // prints the token only then when stdout is captured in a system journal.
+    public static string Token(string data, out bool minted)
     {
+        minted = false;
         if (Environment.GetEnvironmentVariable("ACM_TOKEN") is { Length: > 0 } fromEnv) return fromEnv;
         var settings = Read(data);
         if (settings.TryGetValue("token", out var token) && token.Length > 0) return token;
         token = RandomNumberGenerator.GetHexString(32, lowercase: true);
         Merge(data, new KeyValuePair<string, string>("token", token));
+        minted = true;
         return token;
     }
 
@@ -158,7 +220,7 @@ public static class ServerSettings
         Merge(data, values.ToArray());
     }
 
-    // CF 抓取回退启动器：settings 键 cfScraper，env ACM_SCRAPER 优先；空 = 回退关闭。
+    // CF 抓取回退启动器：settings 键 cfScraper 优先，env ACM_SCRAPER 兜底；空 = 回退关闭。
     public static string CfScraper(string data)
     {
         var settings = Read(data);

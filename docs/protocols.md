@@ -101,24 +101,69 @@ manager → 引擎：
 
 ## HTTP API
 
-同源 JSON 接口，默认 `http://127.0.0.1:27123`；错误返回 `{ "error": "说明" }`。浏览器跨站 Origin 被拒绝。
+同源 JSON 接口，默认 `http://127.0.0.1:27123`；错误返回 `{ "error": "说明" }`。浏览器跨站 Origin 被拒绝；未知的 `/api/*` 路径返回 404 JSON，不会落到前端首页。
+
+**访问控制**。接口归入哪一类集中在 `src/Judge.Server/ApiGates.cs`，服务启动时与已注册路由逐条对账，没归类的写接口直接拒绝启动。
+
+- 匿名可访问：`POST /api/auth`、`POST /api/users/register|login|logout`、`GET /api/users/me`、`GET /api/features`；`GET /api/review-bridge/judge-data` 另凭回解专用令牌。
+- 其余 `/api` 接口需要登录（会话 Cookie `acm_user`）或管理员令牌（`Authorization: Bearer` / Cookie `acm_access`）。未登录返回 401，响应体带 `code`（`login_required` 或 `admin_token_required`）。
+- 管理面只认管理员令牌：题目与题包、比赛、用户管理、荣誉与处罚、设置、重评、CF 抓题预览。
+- 登录即可调用：提交、对拍、题目笔记、错题本、题单、模拟赛、站内信、比赛提问与讨论评论、个人资料 / 密码 / CF 绑定 / 备份。CF 历史同步与导入、回解联动另有「管理员或个人训练站」门禁，比赛模式下选手调用返回 403。
 
 | 方法 | 路径 | 行为 |
 |---|---|---|
-| GET / PUT | `/api/environment` / `/api/settings` | 查询环境 / 设置 `{compiler:绝对路径}` |
-| GET / POST | `/api/problems` | 列表（选手仅见已发布题目，管理员额外带 `published` 字段）/ 新建完整题目对象 |
-| GET / PUT / DELETE | `/api/problems/{id}` | 查询 / 更新 / 删除题目，历史保留；未发布题目对非管理员返回 404 |
+| GET | `/healthz` | 存活探针（无认证） |
+| POST | `/api/auth` | 管理端登录 `{token}`，成功后下发令牌 Cookie；错误令牌返回 401 |
+| GET | `/api/features` | 站点特性：个人模式、站点名、注册通道是否开放、站点时区偏移 `tzOffsetMinutes` |
+| GET / PUT | `/api/environment` / `/api/settings` | 查询环境（编译器路径等仅管理员可见）/ 设置 `{compiler:绝对路径, parallelism}`，可选 `siteTitle`、`personalMode`、`reviewBridgeUrl`、`reviewBridgeAutoComplete`、`cfScraper` |
+| POST | `/api/users/register` / `login` / `logout` | 选手注册、登录、登出 |
+| GET / PUT | `/api/users/me` | 当前用户（含勋章与警告数）/ 资料与匿名开关、周目标 |
+| POST / DELETE | `/api/users/me/password`，`/api/users/me/codeforces`（及 `/verify`） | 改密码；发起 / 完成 CF 绑定挑战、解绑 |
+| GET / POST | `/api/users/me/backup`，`/api/users/me/backup/restore` | 个人数据导出 / 恢复（错题本、笔记、题单、CF 清单） |
+| GET / DELETE | `/api/users`，`/api/users/{id}` | 用户列表 / 删除账号（管理员；删除后其提交保留但不再显示姓名） |
+| PUT / POST / GET | `/api/users/{id}/title`、`…/contribution`、`…/sanctions`、`…/honors` | 头衔、贡献值、处罚记录、荣誉墙（管理员） |
+| GET | `/api/leaderboard` | CF rating 榜、解题榜、校内 rating 榜 |
+| GET / POST | `/api/problems` | 列表 / 新建完整题目对象。未发布、以及所属比赛未开赛的题目对选手不可见 |
+| GET / PUT / DELETE | `/api/problems/{id}` | 查询 / 更新 / 删除题目，历史保留；选手拿到的是脱敏视图 |
+| GET / PUT | `/api/problems/{id}/note` | 题目笔记 `{body}`，清空正文即删除 |
 | POST | `/api/problems/{id}/harden` | 强化测试数据：`{tests:[{input}]}`（≤20 条），沙箱编译标准答案逐条运行生成答案，以 `h01…` 追加为测试点；任一条超时/异常/答案超限则整体拒绝 |
-| POST | `/api/problems/{id}/brute` | 暴力对拍：`{source}` 编译后按题目限额逐测试点运行，遇首个非 AC 即停，返回 `{results,stopped}` |
+| POST | `/api/problems/{id}/answers` | 标程补全答案 `{names}`：对答案为空的测试点用标准答案沙箱运行后回填 |
+| POST | `/api/problems/{id}/brute` | 暴力对拍：`{source}` 编译后按题目限额逐测试点运行，遇首个非 AC 即停，返回 `{results,stopped}`；与提交同一可见性门，限流与提交分开计 |
+| POST | `/api/problems/{id}/plagiarism` | 代码查重 `{threshold}`（管理员） |
 | POST | `/api/problems/{id}/rejudge-all` | 整题重测：该题全部历史提交按**当前**题目快照（含强化数据）重新入队，返回 `{requeued}` |
 | GET | `/api/problems/{id}/export` | ZIP 下载 |
-| POST | `/api/packages/preview` | multipart `file`，返回验证后的题目对象；POST 到 problems 完成导入 |
-| GET / POST | `/api/submissions` | 最近 200 条 / `{problemId,source}` 创建提交（未发布题目仅管理员可提交） |
-| GET | `/api/submissions/{id}` | 提交、结果、原始源码 |
+| POST | `/api/packages/preview`，`/preview-multi` | multipart `file`，返回验证后的题目对象（单题 / 整赛逐题）；POST 到 problems 完成导入 |
+| POST | `/api/packages/tests` | multipart `file`，把外部数据 zip 解析成测试点列表 |
+| POST | `/api/packages/codeforces` | `{query}`（题号或题目页 URL），抓取 CF 题面与官方样例 |
+| GET / POST | `/api/contests` | 比赛列表 / 新建（成员题须已评级并绑定出题人） |
+| GET / PUT / DELETE | `/api/contests/{id}` | 比赛主页（简介、人员、带编号的题目表）/ 修改 / 删除 |
+| GET | `/api/contests/{id}/standings` | ICPC 排行榜；已结束的 rated 比赛首次访问时结算校内 rating |
+| GET / POST | `/api/contests/{id}/clarifications`，`/announcements` | 提问与公告列表 / 选手提问（管理员可发公告） |
+| PUT / DELETE | `/api/clarifications/{id}` | 回复、公开、删除提问或讨论帖（管理员） |
+| POST / DELETE | `/api/clarifications/{id}/comments`，`…/comments/{commentId}` | 评论讨论帖 / 删除评论（本人或管理员） |
+| GET / POST | `/api/submissions` | 最近 200 条 / `{problemId,source}` 创建提交（未发布题目仅管理员可提交；每 IP 每分钟限流） |
+| GET | `/api/submissions/{id}` | 提交、结果、原始源码；他人的提交只给判定与资源读数 |
 | GET | `/api/submissions/{id}/events` | SSE JSON 帧，最终状态后关闭 |
 | POST | `/api/submissions/{id}/cancel` | 取消排队或运行任务 |
-| POST | `/api/submissions/{id}/rejudge` | 用原题目、源码、工具快照创建新提交 |
+| POST | `/api/submissions/{id}/rejudge` | 用原题目、源码、工具快照创建新提交（管理员） |
+| GET | `/api/training` | 训练统计（可带 `?days=N`）：解题、趋势、热力图、周目标、成长值 |
+| GET | `/api/activities` | 活动中心：每日一题、打卡日历、里程碑、荣誉目录 |
+| GET / PUT | `/api/daily` | 每日一题管理 `{date?, problemId}`（管理员；`problemId` 留空 = 清除该日，回退自动轮换） |
+| GET / POST | `/api/review`，`/api/review/{id}/review` | 错题本 / 加入错题本、登记一次复习 `{result, reasons}` |
+| DELETE | `/api/review/{id}` | 移出错题本 |
+| GET / POST | `/api/notes` | 全部笔记 / 直接写笔记（AI 周报、模拟赛复盘） |
+| GET / POST / PUT / DELETE | `/api/lists`，`/api/lists/{id}` | 题单 / 收藏夹 |
+| GET / POST / DELETE | `/api/mock-contests`，`/api/mock-contests/{id}`，`…/summary` | 模拟赛列表 / 新建 `{title, problemIds, durationMinutes}` / 删除；赛后总结 |
+| GET | `/api/cf-contests/{contestId}/preview` | CF 真赛题集预览（标记已入库 / 已刷） |
+| GET / POST | `/api/cf-history`，`/api/cf-history/sync`，`/api/cf-history/import` | AC 历史清单 / 同步 `{handle?}` / 单题导入 `{key}` |
+| GET / POST | `/api/review-bridge/status`、`sync`、`plan`、`writeback` | 回解联动：状态（`judgeToken` 仅管理员可见）、手动同步、今日计划视图、手动回写 |
+| GET | `/api/review-bridge/judge-data` | 回解侧凭专用令牌反向拉取提交与 AC 汇总 |
+| GET / POST / PUT / DELETE | `/api/honors`，`/api/honors/grant`，`/api/userHonors/{id}` | 荣誉目录增删改、授予、撤销（管理员） |
+| GET / POST / DELETE | `/api/users/{id}/sanctions`，`/api/sanctions`，`/api/sanctions/{id}` | 处罚记录、发起处罚（警告 / rating / 小丑）、撤销（管理员） |
+| GET / POST | `/api/notifications/me`，`/api/notifications/read` | 站内消息收件箱 / 标记已读 |
 
-题目对象带 `published` 与 `rating` 标志：`rating` 为 CF 风格 100–3500（0=未评级），**发布与加入比赛都要求已评级**（服务端在保存题目与保存比赛时分别校验）；题目新建默认为草稿，由管理员在验题工作台评级、验证后显式发布。题目的 `exampleSource` 是标准答案源码：一键验题运行它校验全部测试点，强化数据端点也用它计算新增输入的答案。管理端内置 LangChain 助手（浏览器直连用户配置的 OpenAI 兼容服务，请求不经过测评机服务端），用于评级建议与强化数据输入生成。
+题目对象带 `published` 与 `rating` 标志：`rating` 为 CF 风格 100–3500（0=未评级），**发布与加入比赛都要求已评级**（服务端在保存题目与保存比赛时分别校验）；题目新建默认为草稿，由管理员在验题工作台评级、验证后显式发布。题目的 `exampleSource` 是标准答案源码：一键验题运行它校验全部测试点，强化数据端点也用它计算新增输入的答案。管理端内置 AI 助手（浏览器直连用户配置的 OpenAI 兼容服务，请求不经过测评机服务端），用于评级建议、强化数据输入生成与标程起草。
+
+日历口径（「今天」、连续打卡、周目标、每月趋势、年度勋章）都按**站点时区**切分，默认 UTC+8，由环境变量 `ACM_TZ_OFFSET` 或 `settings.json` 的 `tzOffsetMinutes`（分钟）修改；前端经 `/api/features` 取同一个偏移量。
 
 源码快照与结果文件位于 submission id 对应目录。程序 stdout 以可读 UTF-8（替换非法字节）供 UI 展示，同时 `stdoutBase64` 保存原始字节；判题和双轮转发不使用有损展示文本。trace 的 dataBase64 保留方向、时间戳及原始字节。

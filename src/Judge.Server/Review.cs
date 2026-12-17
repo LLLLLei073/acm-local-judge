@@ -23,7 +23,7 @@ public record ReviewItem
     public string? LastResult { get; set; }
     // 错因标注（多选，白名单 ReviewAuto.ErrorReasons）：入本/登记复习时可记，弱项分析按错因聚合分布。
     public List<string> Reasons { get; set; } = [];
-    // 到期提醒的幂等标记：今天（UTC）提醒过就不再发（站内信 type=review）。
+    // 到期提醒的幂等标记：站点时区下的今天提醒过就不再发（站内信 type=review）。
     public DateTimeOffset? LastNotifiedAt { get; set; }
     // 复习历史（最新在前，上限 30 条）：手动登记与读路径自动推进共用。
     public List<ReviewLogEntry> Log { get; set; } = [];
@@ -70,7 +70,7 @@ public static class ReviewAuto
             // 到期提醒（按条幂等：LastNotifiedAt 记录的是日期粒度）。Advance 后可能已顺延，重读最新状态判断。
             var fresh = store.ReviewItem(item.Id);
             if (fresh is null || !IsActive(fresh) || fresh.NextDueAt > now) continue;
-            if (fresh.LastNotifiedAt is { } notified && notified.UtcDateTime.Date == now.UtcDateTime.Date) continue;
+            if (fresh.LastNotifiedAt is { } notified && SiteClock.DayOf(store.Data, notified) == SiteClock.Today(store.Data)) continue;
             fresh.LastNotifiedAt = now;
             store.SaveReviewItem(fresh);
             dueToday++;

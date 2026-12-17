@@ -1,0 +1,118 @@
+# 持续集成：每次推送和每个 PR 都在全新的 Linux 环境里把前端和后端各验一遍。
+# 顺序与本机的 scripts/verify.ps1 / verify.sh 相同：先前端（服务端提供 web/dist 里的页面，接口测试也检查打包结果），
+# 再 publish 服务端与判题 Worker，最后依次跑四个测试套件。提交或推送后，在 GitHub 仓库页面的 Actions 标签页看结果。
+name: verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支上来了新推送，就取消还没跑完的旧一轮。
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: 1
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+
+jobs:
+  web:
+    name: 前端（安装依赖 / 单测 / 构建）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      # pnpm 版本与本机开发环境用的一致（锁文件是 lockfileVersion 9.0）。
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11.18.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      # build 里已含 vue-tsc 类型检查。
+      - run: pnpm build
+      # 构建产物交给后端任务使用。
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  backend:
+    name: 后端（publish 与四个测试套件）
+    needs: web
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
+      # 部署与验收脚本是给服务器用的，本机只做过语法解析；这里在真正的 Linux 上再查一遍语法和换行符。
+      - name: 部署脚本语法
+        run: |
+          for f in scripts/*.sh; do
+            if bash -n "$f"; then echo "ok   $f"; else echo "::error file=$f::语法错误（多半是换行符或引号问题）"; exit 1; fi
+          done
+      - name: 环境信息
+        run: |
+          dotnet --version
+          g++ --version | head -n 1
+          unshare --version
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+      # 判题沙箱在 Linux 上用非特权用户命名空间断网。Ubuntu 24.04 默认用 AppArmor 拦住它，
+      # 这一步尽力放开；失败不中断（沙箱探测不到可用时会退回不断网的模式）。
+      - name: 放开非特权用户命名空间
+        continue-on-error: true
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: dotnet publish src/Judge.Server/Judge.Server.csproj -c Release -o artifacts/server
+      - run: dotnet publish src/Judge.Worker/Judge.Worker.csproj -c Release -o artifacts/worker
+      # 四个套件各占一步并各自限时：某个测试进程挂死时不会拖垮整轮，日志里也能直接看出是哪一套。
+      # 任何一步失败，后面的步骤不再运行。
+      - name: Smoke（原生判题）
+        run: dotnet run --project tests/Judge.Smoke/Judge.Smoke.csproj -c Release
+        timeout-minutes: 10
+      - name: Multiprocess（多进程交互）
+        run: dotnet run --project tests/Judge.MultiprocessTests/Judge.MultiprocessTests.csproj -c Release
+        timeout-minutes: 10
+      - name: ApiTests（接口与权限）
+        run: dotnet run --project tests/Judge.ApiTests/Judge.ApiTests.csproj -c Release
+        timeout-minutes: 20
+      - name: Flow（交互题流程）
+        run: dotnet run --project tests/Judge.FlowTests/Judge.FlowTests.csproj -c Release
+        timeout-minutes: 10
+      # 失败或超时才上传证据目录（服务端日志、事件流水、报告文件，合计约 60 MB），供排查。
+      # 这里的一切都是测试期间临时生成的：临时数据目录、临时令牌，任务结束即销毁。
+      - name: 上传测试证据（仅失败或超时时）
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-evidence
+          path: |
+            artifacts/api-*
+            artifacts/smoke-*
+            artifacts/multiprocess-*
+            artifacts/flow-*
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: 汇总
+        if: success()
+        run: echo '全部套件通过：Smoke、Multiprocess、ApiTests、Flow。' >> "$GITHUB_STEP_SUMMARY"

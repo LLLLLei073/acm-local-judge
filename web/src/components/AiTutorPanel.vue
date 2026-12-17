@@ -5,8 +5,7 @@ import { computed, ref } from 'vue';
 import { Bot, NotebookPen, RefreshCw, Sparkles, Check } from 'lucide-vue-next';
 import { aiReady, loadAiConfig, tutorHints, diagnoseFailure, reviewRecap } from '../ai';
 import { appendRecap, normalizeHints, type Diagnosis } from '../domain/aiTutor';
-import { marked } from 'marked';
-import DOMPurify from 'dompurify';
+import { renderMarkdown } from '../markdown';
 import { normalizeMathDelimiters } from '../domain/mathText';
 import type { Problem } from '../types';
 
@@ -16,7 +15,7 @@ const configured = computed(() => aiReady(loadAiConfig()));
 const busy = ref(false), error = ref(''), started = ref(false);
 const hints = ref<string[]>([]), revealed = ref(0);
 const diagnosis = ref<Diagnosis>(), recap = ref('');
-const renderedRecap = computed(() => DOMPurify.sanitize(marked.parse(normalizeMathDelimiters(recap.value)) as string));
+const renderedRecap = computed(() => renderMarkdown(normalizeMathDelimiters(recap.value)));
 const modeLabel = computed(() => ({ hints: 'AI 点拨', diagnosis: 'AI 诊断', recap: 'AI 复盘' } as Record<string, string>)[props.mode]);
 const runHint = async () => {
   busy.value = true; error.value = ''; started.value = true;

@@ -118,3 +118,66 @@ HTTP/API 回归 41 项（原 33 项 + 新增 8 项），独立数据目录、独
 - **回归**：API 套件 124 → **151 项全绿**（新增 27 项：非数字/过短学号 400、未开赛比赛隐藏题目/详情/提交/名单、未开赛排行榜 400、开赛公布题目与开放排行榜、排行榜参与者/罚时排名/尝试计数、提前收卷后自动结算、两人 Elo +200/-200、rating 落账号、site 榜排序、重复访问结算幂等、源码仅作者/令牌可见、mine 筛选、status+problem 组合筛选）。Windows 全量 verify 通过（Smoke 49 + Multiprocess 18 + 151 API + Flow 36 + 前端构建），证据 `artifacts/{smoke,multiprocess,api,flow}-20261019-*`。
 - **新语义**：比赛时间窗（未开赛题目 404）、ICPC 排行榜（罚时 = 用时 + 20 分钟/错次，同分并列名次）、rated 比赛结束后首次访问排行榜触发一次性多人 Elo 结算（初始 1500、±350 封顶、锁保护幂等）、提交源码作者可见制、题库状态列改为仅统计本人提交（前端 myHistory）。
 - **浏览器端到端**（IAB 实测）：注册（学号提示/浙科大品牌）→ 题库（难度区间筛选、通过人数列）→ UI 提交 AC（SSE 实时）→ 提前收卷 → 比赛卡片（RATED/已结束/时间窗）→ 排行榜（+14/+2、Δ+200/-200）→ 校内 rating 榜。视觉评审 8/10：布局清晰、主题统一、无结构性缺陷；按建议为排行榜格子列加了浅底与分隔线。
+
+## 2026-12-13 · 全项目分批改造（A–G）
+
+全项目评审后的七批改造，按批实施、按批验收。本节记录每批改了什么、验到什么程度、哪些还没验。环境：Windows x64、.NET SDK 10、GCC、Node 26.4.0 与 22.22.2、pnpm 11。
+
+### 批次 A · 部署链路
+
+- `publish-linux.ps1` 把前端打包进 `web/dist`（服务端从这里提供页面），不再有 `wwwroot`。本机跑通，部署包含 `web/dist/index.html` 与 `web/dist/admin.html`。
+- 远端逻辑分成两份。`vps-setup.sh` 做一次性的服务器初始化（幂等）；`vps-install.sh` 每次部署都跑：先把部署包解到 `/opt/acm-judge.new` 并校验完整性，再逐个替换 `artifacts`、`web`、`toolkit`，`data/` 与 `deploy/judge.env` 不动；每次都 `systemctl restart judge`，30 秒内 `/healthz` 与首页没有恢复就打印服务日志并回滚到上一版。代码目录归 root，只有 `data/` 归 `judge`。
+- `vps-setup.sh` 装 nginx 并写入 80 → `127.0.0.1:27123` 的站点（`client_max_body_size 90m`、`proxy_buffering off`、`X-Forwarded-For/Proto`、`proxy_read_timeout 3600s`），停用自带的默认站点。站点文件只在首次写入，之后的部署不覆盖，手工加的证书得以保留。运行时下载加了连接超时、总时限、三次重试和失败提示。
+- `verify-vps.ps1` 增加三项页面断言（首页、无令牌的 `/admin` 是登录门、带令牌的 `/admin` 是控制台）和一项入口断言（经 80 端口、带允许的 Host 能取到 `/healthz` 与首页）。
+- 仓库：新增 `.gitattributes`（`*.sh` 固定 LF），四个 `.sh` 加可执行位。
+- **验到哪**：四个 `.sh` 过 `bash -n`、无 CR；三个 `.ps1` 语法解析通过、纯 ASCII。nginx 站点与运行时下载两步的原文被抽到临时目录执行，46 项逻辑断言通过（`bash scripts/tests/vps-steps.sh`）。
+- **没验的**：nginx 配置本身没有经过真实的 `nginx -t`（本机没有 nginx），整条链路没有上过真机。服务器到位后跑 `deploy-vps.ps1`，再跑 `verify-vps.ps1`。
+
+### 批次 B · 后端行为修复
+
+- **权限**：对拍（`brute`）与提交共用同一套题目可见性检查，纳入限流，进程内并发上限 2，判定统一用 `Engine.Compare`。CF 出网接口（真赛预览、AC 历史同步、导入）只对管理员和个人训练站开放。`review-bridge/status` 的 `judgeToken` 只对管理员返回。`/api/daily` 的 GET 与 PUT 共用日期校验。
+- **沙箱**：启动 Worker 时不再继承全部 `ACM_*` 环境变量，只留父进程 PID、网络隔离、cgroup 三类。只有确实编译了 checker / interactor / manager 时才写 `answer.txt`。
+- **数据与性能**：toolkit 不再每份提交拷一份，改为 `<data>/toolkit/<指纹>/` 共享快照。Worker 结束后删除工作目录（`ACM_KEEP_WORK=1` 可保留）。提交上下文改读 `meta.json` 边车，旧提交回退为整份解析。`settings.json` 读取带修改时间缓存，写入改为原子替换。
+- **其余**：401 响应带机器可读的 `code`（`admin_token_required` / `login_required`），前端按它区分两种登录。Cookie 在 HTTPS 下带 `Secure`。systemd 托管时启动日志不再打印令牌（首次生成除外）。非本人的提交不下发 stdout、stderr、编译日志与通信记录。登录成败与管理端写操作记审计日志。未知的 `/api/*` 返回 404 JSON。AI 请求把 `human` 映射成 `user`。`gen.mjs` 先验证再发布。
+- **回归**：ApiTests 497 → **521**；Smoke 49、Multiprocess 18、Flow 36、前端 72 全绿。
+
+### 批次 C · 时区、题库摘要列、门禁自检
+
+- **站点时区**：新增 `SiteClock`（默认 UTC+8；`settings.json` 的 `tzOffsetMinutes` 或环境变量 `ACM_TZ_OFFSET`）。「今天」、连续打卡、年度勋章、周目标、每日一题、复习计划都改按站点时区切日，不再用 UTC 自然日。`/api/features` 下发 `tzOffsetMinutes`，前端 `domain/siteClock.ts` 用同一个偏移算日期键。
+- **题库摘要列**：`problems` 表新增 `title / mode / limits / published / rating / authorId / tags / testCount` 八列与覆盖索引 `problems_summary`，列表类接口不再加载整条题体。老库在启动时逐行回填，一次只读一条题体，只发生在升级后的第一次启动。迁移只加列，旧版本代码可以直接回退。
+- **门禁自检**：`IsAdminRequest`、匿名放行名单、选手可写名单集中到 `ApiGates.cs`。启动时遍历全部已注册路由，任何非 GET 的 `/api` 接口没有归类就报错并列出。
+- **副本演练**（2.88 GB 的库复制一份，原库未动）：首次启动回填 275 题约 37 秒，进程内存峰值约 755 MB，`/api/problems` 23 毫秒；第二次启动 0.6 秒、75 MB；库增大约 3 MB；逐题核对接口返回与库内题体一致。
+- **回归**：ApiTests 521 → **536**。备份在 `artifacts/backup-20261212/`（`judge.db` 的 SHA-256 与原库一致，另含 `settings.json`）。
+
+### 批次 D · 测试与验收脚本
+
+- `verify.ps1` 与 `verify.sh` 把前端的安装、单测、构建挪到最前，因为服务端提供 `web/dist`，接口测试也检查打包结果。结尾每个套件只保留最近 5 个证据目录，清理失败只告警、不判失败。
+- ApiTests 可移植性：抓取桩按平台生成（Windows 是 `.bat`，其它是带 shebang、0755 的 `.sh`）；OJ 实例改绑回环，不再依赖局域网 IPv4；合并重复的辅助函数；补上漏测的 4 条路由（改密码、解绑 CF、撤销荣誉、模拟赛列表）。
+- FlowTests 不再改写 `examples/VisualFlow.zip`，改写到证据目录。
+- **回归**：ApiTests 536 → **550**。一次 `verify.ps1` 端到端约 5 分钟。
+
+### 批次 E · 拆分 Program.cs（纯搬移）
+
+- `Program.cs` 1611 行 → 67 行，只留启动与挂载。接口按业务域拆成 9 个 `*Endpoints.cs`，共享函数进 `ServerHelpers.cs`，`harden / brute / answers` 共用的沙箱流程进 `SandboxTools.cs`，请求管线中间件进 `ApiGates.UseApiGates`，请求体类型进 `ApiModels.cs`，启动期的取值经 `ServerContext` 传递。
+- **怎么确认没改行为**：拆分前后的「方法 + 路径」清单逐条比对，98 条完全一致；处理器代码做了逐词元比对，差异只有拼接处的胶水；全量回归 Smoke 49 / Multiprocess 18 / ApiTests 550 / Flow 36 / 前端 72。
+- 两个编译器层面的坑：启动代码必须放在局部函数里，因为顶层语句的局部变量会在整个编译单元里遮蔽 `using static` 引入的同名字段（CS8801）；带平台兼容性标注的 API（如 `File.SetUnixFileMode`）不要直接写在巨型顶层语句里，会让编译病态变慢（已挪进 `tests/Judge.ApiTests/ExecBit.cs`）。
+
+### 批次 F · 仓库卫生与文档
+
+- 移出仓库：`_srv2.json`、`.zcode/plans/` 下的旧计划文件、`tools/skill-problems/` 下的备份与修复日志。`.gitignore` 补 `.zcode/` 与 `*.bak`，去掉重复行。
+- 文档：README（个人训练站、时区、保留策略、源码结构、CI）、SECURITY（门禁表、CF 与审计、写入点、沙箱不隔离文件系统）、`docs/deploy.md`（环境变量表、反向代理）、`docs/lowcost-deploy.md`（脚本分工、回滚、数据迁移口径）、`docs/protocols.md`（访问控制规则、按前缀的接口表，去掉 LangChain）。
+- 收尾时把文档与脚本逐条对了一遍，发现 `vps-setup.sh` 的 nginx 与下载超时两处改动没有落在工作区（文档写了，脚本里没有），已补上并补了测试。按现状部署的话网站会打不开，因为服务只监听回环地址。
+
+### 批次 G · CI 与前端去重
+
+- **CI**：新增 `.github/workflows/verify.yml`。推送 `main`、提 PR 或手动触发时，在 GitHub 的 Linux 机器上先跑前端（Node 22 + pnpm 11.18：安装、`pnpm test`、`pnpm build`），再跑后端（.NET 10：下载前端产物、`bash -n` 检查部署脚本、发布服务端与 Worker、依次跑四个套件，各步限时）。失败或超时才上传测试证据。Action 的大版本按 GitHub 上的当前最新版选择（2026-12-13 查询：checkout v7、setup-node v7、upload-artifact v7、download-artifact v8、setup-dotnet v6、pnpm/action-setup@v6，运行时均为 Node 24）；按 GitHub 的弃用时间表，仍基于 Node 20 的旧大版本已不可靠。
+- **验到哪**：工作流文件用 YAML 解析器读过并做了结构断言（2 个任务、21 步，四个套件的顺序与 `verify.sh` 一致）。用本机的 Node 22.22.2 + pnpm 11 实跑过前端单测与构建，77 项全过、构建成功。**工作流本身还没有在 GitHub 上跑过**，首次运行在推送之后，Linux 侧的问题到时逐个修。
+- **前端去重**：14 处 `DOMPurify.sanitize(marked.parse(...))` 收敛到 `web/src/markdown.ts` 的 `renderMarkdown()`。`client.ts` 的 7 处裸 `fetch` 收敛到一个 `request()`。管理端与选手端重复的 `perform`（忙碌计数加错误落位）抽成 `composables/useActionState.ts`，`fmtTime` 抽成 `domain/format.ts`。没有做整文件格式化。新增单测 5 项，前端 72 → **77**。
+- `renderMarkdown` 放在 `web/src/` 而不是计划里写的 `domain/`：`domain/*.ts` 是不依赖 npm 包的纯模块，`node --test` 直接加载，而它依赖 marked 与 DOMPurify。
+
+### 收尾回归与边界
+
+- 最终全量回归（`scripts/verify.ps1`）：Smoke 49 / Multiprocess 18 / ApiTests 550 / Flow 36 / 前端 77，类型检查与生产构建通过，`ALL CHECKS PASSED`。证据 `artifacts/smoke-20261213-174330`、`multiprocess-20261213-174510`、`api-20261213-174603`、`flow-20261213-174721`。
+- 仍然只覆盖 Windows 本机。Linux 行为（沙箱的 rlimit、cgroup、网络命名空间，以及 nginx 入口）要靠 CI 的首次运行和真机验收。
+- 过程中出现过一次 Smoke 偶发失败（`checker-crash` 被判成 TLE 而不是 Judge Error，重跑通过），属于本机时序抖动，没有放宽断言。
+- 本轮所有改动留在工作区，没有提交：Mimosa 插件会拦截 ZCode 内的 git 提交，需要在 ZCode 之外的终端里提交。

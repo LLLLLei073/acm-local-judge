@@ -47,6 +47,10 @@ public sealed class JudgeQueue(Store store, ILogger<JudgeQueue> logger) : Backgr
             var dll = Path.Combine(store.Root, "artifacts", "worker", "Judge.Worker.dll");
             if (!File.Exists(dll)) throw new FileNotFoundException("请先通过启动脚本构建 Worker", dll);
             var start = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8, UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = dir };
+            // The worker spawns the compiler, the judge tools and the contestant program, and all of
+            // them inherit this environment: drop every ACM_* setting except the sandbox knobs the
+            // sessions read, so a token injected through the environment never reaches a submission.
+            foreach (var key in start.Environment.Keys.Where(k => k.StartsWith("ACM_", StringComparison.Ordinal) && k is not ("ACM_PARENT_PID" or "ACM_NETWORK_ISOLATION" or "ACM_CGROUP" or "ACM_CGROUP_DIR")).ToList()) start.Environment.Remove(key);
             start.Environment["ACM_PARENT_PID"] = Environment.ProcessId.ToString();
             start.ArgumentList.Add(dll); start.ArgumentList.Add(Path.Combine(dir, "request.json"));
             using var process = Process.Start(start) ?? throw new InvalidOperationException("Worker 启动失败");

@@ -4,8 +4,7 @@
 import { computed, ref, watch } from 'vue';
 import { BookOpen, NotebookPen, Play, RefreshCw, Check, X, Plus, Archive, ChevronDown, ChevronRight } from 'lucide-vue-next';
 import { api } from '../client';
-import { marked } from 'marked';
-import DOMPurify from 'dompurify';
+import { renderMarkdown } from '../markdown';
 import { normalizeMathDelimiters } from '../domain/mathText';
 import { ratingColor, type NoteView, type ReviewData, type ReviewItemView, type ReviewSuggestion } from '../types';
 const props = defineProps<{ data?: ReviewData; loading?: boolean }>();
@@ -19,7 +18,7 @@ async function loadNotes() {
   try { notes.value = await api<NoteView[]>('/notes'); notesLoaded.value = true; } catch (e) { notesError.value = e instanceof Error ? e.message : String(e); } finally { notesBusy.value = false; }
 }
 watch(tab, v => { if (v === 'notes' && !notesLoaded.value) loadNotes(); });
-const renderedNote = (n: NoteView) => DOMPurify.sanitize(marked.parse(normalizeMathDelimiters(n.body)) as string);
+const renderedNote = (n: NoteView) => renderMarkdown(normalizeMathDelimiters(n.body));
 // —— 复习动作 ——
 const expanded = ref<string>();
 // 错因标注草稿（按条目暂存，登记时随 AC/WA 一起提交）。

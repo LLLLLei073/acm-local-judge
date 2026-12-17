@@ -29,13 +29,15 @@ public static class HonorsAuto
     }
 
     // 年度勋章：自然年内 formal+monthly+fun 三类比赛各 ≥1 场有该用户的有效 AC → 授予「{Y} 年度勋章」（每用户每年一枚）。
+    // 「自然年」按站点时区切分（开赛时间换算到站点本地日历后再取年份）。
     public static bool GrantYearMedal(Store store, string userId, int year)
     {
         var def = EnsureDef(store, "medal", $"{year} {YearMedalSuffix}", "🏅", "#d97a1a", $"{year} 年度：正赛、月赛、娱乐赛各至少一场有有效过题");
         if (store.UserHonors(userId).Any(uh => store.HonorDefById(uh.HonorId) is { } d && d.Name == $"{year} {YearMedalSuffix}")) return false;
         // 三类（正赛/月赛/娱乐赛）各需一场该用户的有效 AC（比赛窗口内提交 AC）。
         var acs = store.AllSubmissions().Where(x => x.UserId == userId && x.Status == "AC").ToList();
-        bool HasValidAc(Contest c) => c.StartsAt is { } from && c.EndsAt is { } to && from.Year == year
+        var offset = SiteClock.Offset(store.Data);
+        bool HasValidAc(Contest c) => c.StartsAt is { } from && c.EndsAt is { } to && DateOnly.FromDateTime(from.ToOffset(offset).DateTime).Year == year
             && acs.Any(a => c.ProblemIds.Contains(a.ProblemId) && a.CreatedAt >= from && a.CreatedAt <= to);
         foreach (var kind in new[] { "formal", "monthly", "fun" })
             if (!store.Contests().Any(c => c.Kind == kind && HasValidAc(c))) return false;
@@ -44,10 +46,12 @@ public static class HonorsAuto
         return true;
     }
 
-    // —— 打卡 streak：连续 UTC 自然日有任意提交；今天无提交则从昨天回数（断档归零，勋章不回收）。 ——
-    public static int ComputeStreak(IEnumerable<DateTimeOffset> createdAts, DateOnly today)
+    // —— 打卡 streak：连续站点自然日有任意提交；今天无提交则从昨天回数（断档归零，勋章不回收）。 ——
+    // today 是站点时区下的今天（SiteClock.Today）；提交时刻按 offsetMinutes 换算到站点本地日后再比。
+    public static int ComputeStreak(IEnumerable<DateTimeOffset> createdAts, DateOnly today, int offsetMinutes)
     {
-        var days = createdAts.Select(x => DateOnly.FromDateTime(x.UtcDateTime.Date)).ToHashSet();
+        var offset = TimeSpan.FromMinutes(offsetMinutes);
+        var days = createdAts.Select(x => DateOnly.FromDateTime(x.ToOffset(offset).DateTime)).ToHashSet();
         var cursor = days.Contains(today) ? today : today.AddDays(-1);
         int streak = 0;
         while (days.Contains(cursor)) { streak++; cursor = cursor.AddDays(-1); }
@@ -57,7 +61,7 @@ public static class HonorsAuto
     // 打卡勋章：连续天数达到阈值即发（7/30/100），按 HonorId 幂等。
     public static void GrantStreakMedals(Store store, string userId)
     {
-        int streak = ComputeStreak(store.QuerySubmissions(userId: userId, limit: null).Select(x => x.CreatedAt), DateOnly.FromDateTime(DateTimeOffset.UtcNow.UtcDateTime.Date));
+        int streak = ComputeStreak(store.QuerySubmissions(userId: userId, limit: null).Select(x => x.CreatedAt), SiteClock.Today(store.Data), SiteClock.OffsetMinutes(store.Data));
         foreach (var (days, icon, color, desc) in new[] {
             (7, "📅", "#3267cd", "连续 7 天在测评机提交"),
             (30, "🔥", "#d97a1a", "连续 30 天在测评机提交"),

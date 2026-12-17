@@ -3,10 +3,10 @@
 // AC 成长曲线、周目标进度、技能树分组覆盖与 XP 等级。OjPage 的 training 副本仍供技能树/推荐使用。
 import { computed, onMounted, ref, watch } from 'vue';
 import { Activity, BarChart3, Flame, RefreshCw, Sparkles, Target, TrendingUp } from 'lucide-vue-next';
-import { marked } from 'marked';
-import DOMPurify from 'dompurify';
-import { api } from '../client';
+import { renderMarkdown } from '../markdown';
+import { api, features } from '../client';
 import { completeText } from '../ai';
+import { siteDate } from '../domain/siteClock';
 import { ratingColor, statusLabel, type ProblemSummary, type ReviewData, type TrainingData } from '../types';
 import { curvePoints, heatmapColumns, xpLevel } from '../domain/stats';
 import { nodeStats, skillGroups } from '../domain/skillTree';
@@ -55,7 +55,7 @@ const groupCoverage = computed(() => {
 const rangeLabel = computed(() => range.value === 'all' ? '全部时间' : `最近 ${range.value} 天`);
 // —— AI 周报：聚合本周训练 + 错题本数据 → AI 点评 → 存进笔记（weekly- 伪题目，错题本笔记页可回看） ——
 const weeklyBusy = ref(false), weeklyText = ref('');
-const renderedWeekly = computed(() => DOMPurify.sanitize(marked.parse(weeklyText.value) as string));
+const renderedWeekly = computed(() => renderMarkdown(weeklyText.value));
 async function generateWeeklyReport() {
   weeklyBusy.value = true; weeklyText.value = 'AI 教练点评生成中…';
   try {
@@ -73,7 +73,8 @@ async function generateWeeklyReport() {
     const markdown = await completeText(0.4,
       '你是算法竞赛私人教练。根据学员本周训练数据写一篇简短周报：先用 2-3 句点评整体状态与节奏，再给出 2-3 条下周具体可执行的建议（结合错因与难度分布，不空谈）。用简体中文，Markdown 输出，总长不超过 300 字，不要复述原始数据。',
       facts);
-    await api('/notes', { method: 'POST', body: JSON.stringify({ problemId: 'weekly-' + new Date().toISOString().slice(0, 10), body: markdown }) });
+    // 周报笔记的伪题目 id 用站点时区的日期键，与服务端「训练周报 日期」的标题投影同口径。
+    await api('/notes', { method: 'POST', body: JSON.stringify({ problemId: 'weekly-' + siteDate(new Date(), features.value.tzOffsetMinutes), body: markdown }) });
     weeklyText.value = markdown;
   } catch (e) { weeklyText.value = ''; error.value = e instanceof Error ? e.message : String(e); } finally { weeklyBusy.value = false; }
 }

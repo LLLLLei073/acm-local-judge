@@ -1,0 +1,7 @@
+# Line endings: the repo is edited on Windows and deployed to Linux.
+* text=auto
+# Shell scripts must stay LF: a CR after the shebang breaks them on the server.
+*.sh text eol=lf
+# cmd.exe is safest with CRLF.
+*.cmd text eol=crlf
+*.bat text eol=crlf
