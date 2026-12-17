@@ -82,7 +82,7 @@ public static class ReviewBridge
     public static async Task<SyncResult> SyncDailyAsync(Store store, string url, string userId, CancellationToken ct)
     {
         var day = await FetchDayAsync(url, ct) ?? throw new InvalidDataException("回解未返回每日计划");
-        var planDate = day["date"]?.GetValue<string>() ?? DateTimeOffset.UtcNow.UtcDateTime.Date.ToString("yyyy-MM-dd");
+        var planDate = day["date"]?.GetValue<string>() ?? SiteClock.TodayKey(store.Data);
         var summaries = store.ProblemSummaries();
         var items = new List<SyncItem>();
         var planIds = new List<string>();
@@ -207,7 +207,9 @@ public sealed class ReviewBridgeWatcher(Store store) : BackgroundService
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(60));
         while (true)
         {
-            try { await TickAsync(store, CancellationToken.None); }
+            // 停机令牌一路传到 HTTP 调用：服务停止时在途的探测立刻取消，而不是跑完再退出。
+            try { await TickAsync(store, stoppingToken); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch { /* 状态已在 Tick 内记录，周期继续 */ }
             try { await timer.WaitForNextTickAsync(stoppingToken); }
             catch (OperationCanceledException) { break; }

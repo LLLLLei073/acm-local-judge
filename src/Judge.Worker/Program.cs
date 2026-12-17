@@ -35,6 +35,22 @@ try
         Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new Progress(result.Status, result.Message, result.Cases.Count, request.Problem.Tests.Count), Json.Compact));
     });
     await engine.Run(cancellation.Token);
+    // result.json (already swapped in by the final Publish) carries everything the UI shows; the
+    // work tree only holds per-test input/answer copies and compiled binaries, so it is dropped.
+    // ACM_KEEP_WORK=1 keeps it for on-machine debugging.
+    if (Environment.GetEnvironmentVariable("ACM_KEEP_WORK") != "1") RemoveWorkDir(Path.GetDirectoryName(requestPath)!, request.WorkPath);
     return 0;
 }
 finally { cancellation.Cancel(); await watcher; parent?.Dispose(); }
+// Only <submission>/work is ever removed: the path comes from request.json, so it is re-derived
+// and compared instead of being trusted.
+static void RemoveWorkDir(string submissionDir, string workPath)
+{
+    try
+    {
+        var expected = Path.GetFullPath(Path.Combine(submissionDir, "work"));
+        if (!string.Equals(Path.GetFullPath(workPath), expected, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) || !Directory.Exists(expected)) return;
+        Directory.Delete(expected, true);
+    }
+    catch { /* files still held open are left for Retention */ }
+}

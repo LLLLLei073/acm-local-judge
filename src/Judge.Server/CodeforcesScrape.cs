@@ -116,20 +116,21 @@ public static class CodeforcesScrape
         // 限制值在嵌套的 property-title div 之后：按 div 配平取整段再剥标签，First 只能取到第一层会漏值。
         var cpuText = StripTags(SliceDiv(slice, "class=\"time-limit\"")) ?? "";
         var cpuMatch = Regex.Match(cpuText, @"([0-9.]+)\s*(second|milliseconds?)", RegexOptions.IgnoreCase);
+        // CF 页面恒为英文小数点：按固定文化解析，服务器区域设置不影响读数。
         var cpuSeconds = cpuMatch.Success
-            ? double.Parse(cpuMatch.Groups[1].Value) * (cpuMatch.Groups[2].Value.StartsWith("milli", StringComparison.OrdinalIgnoreCase) ? 0.001 : 1)
+            ? double.Parse(cpuMatch.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) * (cpuMatch.Groups[2].Value.StartsWith("milli", StringComparison.OrdinalIgnoreCase) ? 0.001 : 1)
             : 2.0;
         var memText = StripTags(SliceDiv(slice, "class=\"memory-limit\"")) ?? "";
         var memMatch = Regex.Match(memText, @"([0-9.]+)\s*(megabytes?|gigabytes?)", RegexOptions.IgnoreCase);
         var memoryMb = memMatch.Success
-            ? (int)Math.Round(double.Parse(memMatch.Groups[1].Value) * (memMatch.Groups[2].Value.StartsWith("giga", StringComparison.OrdinalIgnoreCase) ? 1024 : 1))
+            ? (int)Math.Round(double.Parse(memMatch.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) * (memMatch.Groups[2].Value.StartsWith("giga", StringComparison.OrdinalIgnoreCase) ? 1024 : 1))
             : 256;
 
         var samplesHtml = SliceDiv(slice, "class=\"sample-test\"");
         // 交互题：样例区是「Interaction log」，从 data-content 取出完整记录供题面展示；块本身从样例区移除。
         string? interactionLog = null;
         bool interactive = samplesHtml != null && samplesHtml.Contains("interaction-log", StringComparison.OrdinalIgnoreCase);
-        if (interactive)
+        if (samplesHtml is not null && interactive)
         {
             var log = Regex.Match(samplesHtml, "data-content=\"([^\"]*)\"");
             if (log.Success) interactionLog = System.Net.WebUtility.HtmlDecode(log.Groups[1].Value).Trim();

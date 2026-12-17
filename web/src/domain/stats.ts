@@ -5,7 +5,8 @@ export interface HeatCell { date: string; label: number; submissions: number; ac
 
 const fmt = (d: Date) => d.toISOString().slice(0, 10);
 const parse = (s: string) => new Date(s + 'T00:00:00Z');
-// UTC 周一为一周起点（与服务端 WeekStart 同口径）。
+// 周一为一周起点（与服务端 WeekStart 同口径）。日期键由服务端按站点时区给出，这里只做按天的加减，
+// 用 UTC 零点只是为了让日期运算不受浏览器时区影响。
 export const weekMonday = (s: string) => { const d = parse(s); return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - ((d.getUTCDay() + 6) % 7))); };
 
 // 年热力图：列=周、行=周一~周日（GitHub 风格）。输入为服务端按「今天倒序 N 天」给出的数组；

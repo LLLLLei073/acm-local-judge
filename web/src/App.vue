@@ -2,13 +2,15 @@
 import { computed, defineAsyncComponent, onMounted, onBeforeUnmount, ref, watch } from 'vue';
 import { Plus, Search, Upload, Download, Play, Square, Settings2, ChevronRight, History, Check, X, FileCode2, Terminal, ArrowUpRight, RefreshCw, Pencil, Trash2, FlaskConical, Layers, AlertCircle, ChevronDown, Trophy, Users, Eye, EyeOff, Sparkles, ArrowLeft, ArrowUp, ArrowDown, Send, MessageSquare, Medal, ShieldAlert, Fingerprint, CalendarDays } from 'lucide-vue-next';
 import { CodeEditor as AsyncCodeEditor } from './components/AsyncEditor';
-import { marked } from 'marked';
-import DOMPurify from 'dompurify';
+import { renderMarkdown } from './markdown';
+import { fmtTime } from './domain/format';
 import { normalizeMathDelimiters } from './domain/mathText';
+import { useActionState } from './composables/useActionState';
+import { siteDate } from './domain/siteClock';
 import FlowEditor from './FlowEditor.vue';
 import FlowPreview from './FlowPreview.vue';
 import { newFlow } from './flow';
-import { api, needsToken, token, loginRequest } from './client';
+import { api, needsToken, token, loginRequest, features, loadFeatures } from './client';
 import JudgeResult from './components/JudgeResult.vue';
 import CaseInspector from './components/CaseInspector.vue';
 import TestDataWorkbench from './components/TestDataWorkbench.vue';
@@ -32,7 +34,7 @@ import { contestKinds, kindLabel } from './types';
 const problems = ref<ProblemSummary[]>([]), selected = ref<Problem>(), search = ref('');
 const history = ref<Submission[]>([]), submission = ref<Submission>(), result = ref<Result>();
 const submissionContext=ref<SubmissionContext>();
-const busy = ref(false), error = ref(''), notice = ref(''), showHistory = ref(false), showContests = ref(false), showUsers = ref(false), expanded = ref<string>();
+const { error, busy, perform } = useActionState(), notice = ref(''), showHistory = ref(false), showContests = ref(false), showUsers = ref(false), expanded = ref<string>();
 const users = ref<{ id: string; studentId: string; name: string; email: string; cfHandle: string; cfRating: number | null; cfRank: string; siteRating: number | null; contribution: number; displayedTitle: string; anonymous: boolean; createdAt: string }[]>([]);
 const contests = ref<ContestInfo[]>([]);
 const contestDraft = ref<{ id?: string; kind: string; title: string; description: string; freezeMinutes: number; freezeRule: 'icpc' | 'ccpc'; problemIds: string[]; labels: Record<string, string>; setterIds: string[]; testerIds: string[]; startsAt: string; endsAt: string; rated: boolean }>();
@@ -50,8 +52,8 @@ function toggleBatchRow(id: string, on: boolean) { batchSelected.value = on ? [.
 function toggleBatchAll(on: boolean) { batchSelected.value = on ? visible.value.map(p => p.id) : []; }
 // 比赛主页预览：用编辑器草稿（含未保存修改）按选手端同样的结构渲染，阶段按当前时间计算。
 const contestPreview = ref(false);
-const contestDescriptionPreview = computed(() => DOMPurify.sanitize(marked.parse(normalizeMathDelimiters(contestDraft.value?.description || '')) as string));
-const importStatementRendered = computed(() => DOMPurify.sanitize(marked.parse(normalizeMathDelimiters(importPreview.value?.statement || '')) as string));
+const contestDescriptionPreview = computed(() => renderMarkdown(normalizeMathDelimiters(contestDraft.value?.description || '')));
+const importStatementRendered = computed(() => renderMarkdown(normalizeMathDelimiters(importPreview.value?.statement || '')));
 const contestPreviewPhase = computed(() => { const d = contestDraft.value; if (!d?.startsAt) return 'open'; const now = Date.now(), start = new Date(d.startsAt).getTime(), end = d.endsAt ? new Date(d.endsAt).getTime() : NaN; return now < start ? 'upcoming' : !isNaN(end) && now >= end ? 'finished' : 'running'; });
 const contestPreviewProblems = computed(() => (contestDraft.value?.problemIds ?? []).map((id, i) => { const p = problemOf(id); return { id, label: (contestDraft.value!.labels[id] ?? '').trim() || autoLabel(i), title: p?.title ?? '（题目已删除）', rating: p?.rating ?? 0, mode: p?.mode ?? 'Standard', authorName: p?.authorName ?? '', published: p?.published ?? false }; }));
 const rosterSearch = ref('');
@@ -101,18 +103,16 @@ const visibleUsers = computed(()=>users.value.filter(u=>(u.name+' '+u.studentId+
 const visibleHistory = computed(()=>history.value.filter(s=>(s.title+' '+(s.userName??'')+' '+s.id).toLowerCase().includes(historySearch.value.trim().toLowerCase())&&(historyVerdict.value==='all'||s.status===historyVerdict.value)));
 const {entries:localDrafts,open:openProblemDraft,restore:restoreProblemDraft,saved:finishProblemDraft,remove:removeProblemDraft,dirty:dirtyProblemDraft,persisted:draftPersisted,status:draftStatus}=useProblemDrafts(draft);
 const previewStatement = ref(false);
-const draftRendered = computed(()=>DOMPurify.sanitize(marked.parse(normalizeMathDelimiters(draft.value?.statement||'')) as string));
+const draftRendered = computed(()=>renderMarkdown(normalizeMathDelimiters(draft.value?.statement||'')));
 const aiPreview = ref<{problemId:string;tests:{input:string}[]}>();
 const statementSuggestion = ref('');
 
 const verifyOf = (problemId: string) => history.value.filter(s => s.problemId === problemId && !s.userId).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
 const info = computed(() => selected.value ? modeInfo(selected.value.mode) : modes[0]);
-const rendered = computed(() => DOMPurify.sanitize(marked.parse(normalizeMathDelimiters(selected.value?.statement || '')) as string));
+const rendered = computed(() => renderMarkdown(normalizeMathDelimiters(selected.value?.statement || '')));
 const running = computed(() => submission.value && active(submission.value.status));
 const currentCase = computed(() => result.value?.cases.find(c => c.name === expanded.value));
 const osName = computed(() => environment.value ? environment.value.os.split(' ')[0] : '本地');
-let pendingOperations=0;
-async function perform<T>(fn: () => Promise<T>):Promise<T|undefined> { error.value=''; pendingOperations++; busy.value=true; try { return await fn(); } catch(e) { error.value=e instanceof Error?e.message:String(e); } finally { busy.value=--pendingOperations>0; } }
 async function login() {
   await perform(async () => {
     await loginRequest();
@@ -137,7 +137,8 @@ const grantPick = ref(''), opsTitle = ref(''), opsDelta = ref(1), opsReason = re
 const plagiarism = ref<{ threshold: number; pairs: PlagiarismPair[] }>();
 const problemContests = computed(() => selected.value ? contests.value.filter(c => c.problemIds.includes(selected.value!.id)) : []);
 // —— 每日一题（活动）：手动指定优先，未指定日期自动轮换 ——
-const dailyAdmin = ref({ date: new Date().toISOString().slice(0, 10), problemId: '' });
+// 日期默认值用站点时区（与服务端 daily 表的日期键同口径），不用浏览器的 UTC 日期。
+const dailyAdmin = ref({ date: siteDate(new Date(), features.value.tzOffsetMinutes), problemId: '' });
 const dailyCurrent = ref<{ date: string; problemId: string; title: string; manual: boolean }>();
 async function loadDaily() { dailyCurrent.value = await api<typeof dailyCurrent.value>('/daily?date=' + dailyAdmin.value.date); }
 async function saveDaily() {
@@ -288,7 +289,6 @@ const toLocalInput = (iso: string | null) => {
 };
 const toIso = (value: string) => value ? new Date(value).toISOString() : null;
 const phaseText = (phase: string) => ({ open: '长期开放', upcoming: '未开始', running: '进行中', finished: '已结束' }[phase] ?? phase);
-const fmtTime = (iso: string | null) => iso ? new Date(iso).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
 function editContest(c?: ContestInfo) {
   if (!users.value.length) loadUsers().catch(() => {});
   rosterPick.value = { setter: '', tester: '' }; contestPreview.value = false;
@@ -581,7 +581,7 @@ async function postAnnouncement() {
     announcementDraft.value = ''; await reloadClarifications(); notice.value = '公告已发布';
   });
 }
-async function openSettings() { aiFeedback.value=''; await perform(async () => { environment.value = await api('/environment'); compiler.value = environment.value!.compiler; parallelism.value = environment.value!.parallelism; reviewBridgeUrl.value = environment.value!.reviewBridgeUrl ?? ''; reviewBridgeAuto.value = environment.value!.reviewBridgeAutoComplete !== false; cfScraper.value = environment.value!.cfScraper ?? ''; const site=await fetch('/api/features').then(r=>r.json()); siteTitle.value = site.siteTitle ?? ''; personalMode.value = !!site.personalMode; settings.value = true; }); }
+async function openSettings() { aiFeedback.value=''; await perform(async () => { environment.value = await api('/environment'); compiler.value = environment.value!.compiler; parallelism.value = environment.value!.parallelism; reviewBridgeUrl.value = environment.value!.reviewBridgeUrl ?? ''; reviewBridgeAuto.value = environment.value!.reviewBridgeAutoComplete !== false; cfScraper.value = environment.value!.cfScraper ?? ''; await loadFeatures(); siteTitle.value = features.value.siteTitle ?? ''; personalMode.value = !!features.value.personalMode; settings.value = true; }); }
 async function saveSettings() { await perform(async () => { if (!Number.isInteger(parallelism.value) || parallelism.value < 1 || parallelism.value > 8) throw new Error('并行评测数必须是 1–8 的整数'); await api('/settings', {method:'PUT', body:JSON.stringify({compiler: compiler.value, parallelism: String(parallelism.value), siteTitle: siteTitle.value.trim(), personalMode: personalMode.value ? 'true' : 'false', reviewBridgeUrl: reviewBridgeUrl.value.trim(), reviewBridgeAutoComplete: reviewBridgeAuto.value ? 'true' : 'false', cfScraper: cfScraper.value.trim()})}); settings.value = false; environment.value = await api('/environment'); notice.value = '设置已保存。回解联动' + (reviewBridgeUrl.value.trim() ? '已启用（OJ 端约一分钟内自动探测连接）' : '保持关闭') + '；CF 抓取回退' + (cfScraper.value.trim() ? '已启用' : '保持关闭'); }); }
 async function openEditor(p: ProblemSummary) { const loaded=await select(p.id); if(loaded)edit(loaded); }
 let environmentClock: ReturnType<typeof setInterval> | undefined;

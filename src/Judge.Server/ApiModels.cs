@@ -1,0 +1,34 @@
+namespace Judge.Server;
+
+// HTTP 请求体模型（各端点的 lambda 参数类型）。
+record SubmitBody(string ProblemId, string Source, string? Purpose = null);
+record HardenBody(List<TestInput>? Tests, string? Source = null);
+record AnswersBody(List<string>? Names = null);
+record GrantBody(string HonorId, string UserId, string? ContestId);
+record DailyBody(string? Date, string? ProblemId);
+record ReviewBody(string? ProblemId, DateTimeOffset? NextDueAt, List<string>? Reasons = null);
+record ReviewResultBody(string? Result, List<string>? Reasons = null);
+record NoteBody(string? Body);
+record PlagiarismBody(double? Threshold);
+record TitleBody(string? Title, string? UserId, string? Kind, string? Reason, string? ContestId);
+record ContributionBody(int Delta);
+record SanctionBody(string UserId, string? Kind, string? Reason, string? ContestId);
+record ClarifyBody(string? Question, string? Answer, string? ProblemId, bool? Public, string? Kind, string? ParentId);
+record ReadNotificationsBody(List<string>? Ids);
+record CfScrapeBody(string? Query);
+record TestInput(string Input);
+record BruteBody(string? Source);
+record AuthBody(string? Token);
+record RegisterBody(string? StudentId, string? Name, string? Email, string? Password);
+record LoginBody(string? StudentId, string? Password);
+record ProfileBody(string? Name, string? Email, bool? Anonymous, int? WeeklyGoalAc = null);
+record ListBody(string? Title, string? Description, List<string>? ProblemIds);
+record WritebackBody(string? ProblemId);
+record MockBody(string? Title, List<string>? ProblemIds, int? DurationMinutes);
+record CfSyncBody(string? Handle);
+record CfImportBody(string? Key);
+record NewNoteBody(string? ProblemId, string? Body);
+record BackupBody(List<Note>? Notes, List<ReviewItem>? ReviewItems, List<ProblemList>? Lists, List<CfAcRecord>? CfAc, List<DailyChallenge>? Dailies);
+record PasswordBody(string? CurrentPassword, string? NewPassword);
+record CfBody(string? Handle);
+record CfVerifyBody(string? Code);

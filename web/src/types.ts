@@ -15,7 +15,8 @@ export interface UserInfo { id: string; studentId: string; name: string; email: 
 export interface HonorDef { id: string; type: 'medal' | 'title'; name: string; icon: string; color: string; description: string }
 export interface UserHonorRow { id: string; honorId: string; contestId?: string | null; source: string; grantedAt: string; name: string; type: string; icon: string; color: string }
 // —— 个人训练：站点特性 / 错题本与复习 / 题目笔记 / 题单 ——
-export interface FeatureInfo { personalMode: boolean; siteTitle: string; canRegister: boolean }
+// tzOffsetMinutes：站点时区相对 UTC 的偏移，前后端的「今天」共用（见 domain/siteClock.ts 与服务端 SiteClock）。
+export interface FeatureInfo { personalMode: boolean; siteTitle: string; canRegister: boolean; tzOffsetMinutes: number }
 export interface ReviewLogEntryView { at: string; result: string; stage: number }
 export interface ReviewItemView { id: string; problemId: string; status: 'active' | 'mastered'; title: string; rating: number; nextDueAt: string; stageIndex: number; reviewCount: number; lastReviewedAt: string | null; lastResult: string | null; due: boolean; reasons?: string[]; masteredAt?: string | null; log?: ReviewLogEntryView[] }
 export interface ReviewSuggestion { problemId: string; title: string; rating: number; attempts: number; lastStatus: string }
@@ -33,7 +34,8 @@ export interface CfHistoryData { items: CfAcItemView[]; libraryKeys: string[] }
 export interface CfContestPreviewProblem { key: string; index: string; name: string; rating: number; inLibrary: boolean; solved: boolean }
 export interface CfContestPreview { contestId: number; name: string; durationMinutes: number; problems: CfContestPreviewProblem[] }
 // —— 回解（contest-review）本地联动桥 ——
-export interface BridgeStatus { configured: boolean; url?: string | null; connected: boolean; lastCheckAt: string | null; lastSyncAt: string | null; lastError: string | null; planDate: string | null; autoComplete: boolean; judgeToken: string; listTitle: string }
+// judgeToken（反向拉取测评机数据的专用令牌）只对管理员下发；选手侧字段缺省（服务端省略 null）。
+export interface BridgeStatus { configured: boolean; url?: string | null; connected: boolean; lastCheckAt: string | null; lastSyncAt: string | null; lastError: string | null; planDate: string | null; autoComplete: boolean; judgeToken?: string | null; listTitle: string }
 export interface BridgePlanItem { key: string; source: string; kind: string; importable: boolean; problemId: string | null; name: string; rating: number; phase: string; completed: boolean; attempted: boolean; url: string; reason: string }
 export interface BridgeSyncItem { key: string; kind: string; problemId: string | null; action: 'imported' | 'existing' | 'skipped'; reason?: string | null }
 export interface BridgeSyncSummary { planDate: string; items: BridgeSyncItem[]; listId: string; listCount: number }

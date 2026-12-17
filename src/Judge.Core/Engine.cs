@@ -34,6 +34,10 @@ public sealed partial class Engine(JudgeRequest request, Action<JudgeResult>? pr
             if (P.Mode == JudgeMode.Multiprocess && P.Flow?.Enabled != true || P.Mode == JudgeMode.Communication && P.ManagedCommunication) tools.Add(("manager", P.Manager));
             foreach (var (name, source) in tools)
                 if (!string.IsNullOrWhiteSpace(source) && !await Compile(name, source, true, token)) return result;
+            // Only judge tools read answer.txt. A plain standard/communication run compares against
+            // test.Answer in memory, so the answer is not put next to the solution's working
+            // directory where "../answer.txt" would hand it to the contestant program.
+            bool needsAnswer = binaries.ContainsKey("checker") || binaries.ContainsKey("interactor") || binaries.ContainsKey("manager");
             result.Status = "Running"; Publish();
             // 展示型样例（SampleOnly，如交互题的交互时序）不参与评测，进度 total 按实际参与点计。
             var active = P.Tests.Select((test, index) => (test, index)).Where(x => !x.test.SampleOnly).ToList();
@@ -43,7 +47,7 @@ public sealed partial class Engine(JudgeRequest request, Action<JudgeResult>? pr
                 var (test, i) = active[k];
                 var dir = Path.Combine(Root, $"case-{i:D4}"); Directory.CreateDirectory(dir);
                 await File.WriteAllTextAsync(Path.Combine(dir, "input.txt"), test.Input, new UTF8Encoding(false), token);
-                await File.WriteAllTextAsync(Path.Combine(dir, "answer.txt"), test.Answer, new UTF8Encoding(false), token);
+                if (needsAnswer) await File.WriteAllTextAsync(Path.Combine(dir, "answer.txt"), test.Answer, new UTF8Encoding(false), token);
                 var c = P.Mode switch
                 {
                     JudgeMode.Interactive => await Interactive(test, dir, token),

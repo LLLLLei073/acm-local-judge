@@ -45,7 +45,9 @@ using (var zip = new MemoryStream(zipped))
         Json.Write(imported with { Id = problem.Id, Published = problem.Published }) == Json.Write(problem),
         "ZIP preserves ordered flow, members and samples while importing as a new draft");
 }
-File.WriteAllBytes(Path.Combine(root, "examples", "VisualFlow.zip"), zipped);
+// 测试不往源码树里写：导出的示例包留在证据目录。examples/VisualFlow.zip 是静态文件，
+// 示例题的生成逻辑改动后，把这里的 VisualFlow.zip 拷回 examples/ 即可更新。
+File.WriteAllBytes(Path.Combine(work, "VisualFlow.zip"), zipped);
 var store = new Store(root, Path.Combine(work, "store"));
 var saved = store.Save(Fresh(), true);
 var submission = store.AddSubmission(saved, saved.ExampleSource, compiler);

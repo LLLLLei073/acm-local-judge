@@ -3,9 +3,10 @@ import { computed, defineAsyncComponent, onMounted, onBeforeUnmount, ref, watch 
 import { Search, ChevronRight, ChevronLeft, Code2, BookOpen, History, Check, X, Terminal, ArrowUpRight, RefreshCw, Play, Square, Upload, Layers, AlertCircle, ChevronDown, Trophy, Filter, Medal, Settings, LogOut, Clock, Copy, BarChart3, Users, MessageSquare, Send, Download, CalendarDays, Bell, GraduationCap, NotebookPen, Sparkles, Bot, ListChecks, Plus, Link2, Timer, GitCompare, Globe } from 'lucide-vue-next';
 import { skillNodeByTag } from './domain/skillTree';
 import { CodeEditor as AsyncCodeEditor } from './components/AsyncEditor';
-import { marked } from 'marked';
-import DOMPurify from 'dompurify';
+import { renderMarkdown } from './markdown';
+import { fmtTime } from './domain/format';
 import { normalizeMathDelimiters } from './domain/mathText';
+import { useActionState } from './composables/useActionState';
 import { appendRecap } from './domain/aiTutor';
 import { bruteAssessment } from './domain/judge-tools';
 import { aiReady, completeText, loadAiConfig, saveAiConfig, fetchModels, testConnection, type AiConfig } from './ai';
@@ -40,7 +41,7 @@ const contestKindFilter = ref('all');
 const source = ref('// C++23\n#include <bits/stdc++.h>\nusing namespace std;\n\nint main() {\n    ios::sync_with_stdio(false);\n    cin.tie(nullptr);\n\n    return 0;\n}\n');
 const tab = ref('statement'), history = ref<Submission[]>([]), submission = ref<Submission>(), result = ref<Result>();
 const submissionContext=ref<SubmissionContext>();
-const busy = ref(false), error = ref(''), notice = ref(''), expanded = ref<string>();
+const { error, busy, perform } = useActionState(), notice = ref(''), expanded = ref<string>();
 const snapshotSource = ref(''), showSnapshot = ref(false), canViewSource = ref(false);
 const training = ref<TrainingData>();
 const sortBy = ref('default'), contestPhase = ref('all'), leaderboardSearch = ref('');
@@ -55,15 +56,15 @@ const contestHome = ref<ContestDetail>();
 // 比赛公告与提问：公告全可见；选手可在进行中提问，看到自己的问答与公开问答。
 const contestClarifications = ref<ClarificationView[]>();
 const askOpen = ref(false), askBusy = ref(false), askDraft = ref({ problemId: '', question: '' });
-const contestDescription = computed(() => DOMPurify.sanitize(marked.parse(normalizeMathDelimiters(contestHome.value?.description || '')) as string));
-const renderedEditorial = computed(() => DOMPurify.sanitize(marked.parse(normalizeMathDelimiters(selected.value?.editorial || '')) as string));
+const contestDescription = computed(() => renderMarkdown(normalizeMathDelimiters(contestHome.value?.description || '')));
+const renderedEditorial = computed(() => renderMarkdown(normalizeMathDelimiters(selected.value?.editorial || '')));
 // 每秒走动的时钟，给比赛卡片提供「距开赛 / 剩余时间」倒计时。
 const nowMs = ref(Date.now());
 const copiedSample = ref('');
 const environment = ref<{ os: string; memoryMetric: string; workerReady: boolean; parallelism: number; judging: number; queued: number }>();
 const { connect, close: closeFeed, connection } = useSubmissionFeed(submission, result, () => { loadHistory().catch(() => {}); loadMyHistory().catch(() => {}); loadTraining().catch(() => {}); loadReview().catch(() => {}); }, submissionContext);
 const info = computed(() => selected.value ? modeInfo(selected.value.mode) : modes[0]);
-const rendered = computed(() => DOMPurify.sanitize(marked.parse(normalizeMathDelimiters(selected.value?.statement || '')) as string));
+const rendered = computed(() => renderMarkdown(normalizeMathDelimiters(selected.value?.statement || '')));
 const running = computed(() => submission.value && active(submission.value.status));
 const latest = computed(() => selected.value ? lastOf.value.get(selected.value.id) : undefined);
 const currentCase = computed(() => result.value?.cases.find(c => c.name === expanded.value));
@@ -94,7 +95,7 @@ async function removeFromNotebook() {
 }
 // —— 题目笔记：一人一题一条，Markdown；随题目加载，清空保存即删除 ——
 const noteText = ref('');
-const renderedNoteHtml = computed(() => DOMPurify.sanitize(marked.parse(normalizeMathDelimiters(noteText.value)) as string));
+const renderedNoteHtml = computed(() => renderMarkdown(normalizeMathDelimiters(noteText.value)));
 async function loadNote() {
   if (!selected.value) { noteText.value = ''; return; }
   try { const n = await api<NoteView | null>('/problems/' + selected.value.id + '/note'); noteText.value = n?.body ?? ''; } catch { noteText.value = ''; }
@@ -184,7 +185,7 @@ function backFromContestViews() {
 }
 // 模拟赛 AI 复盘：逐题判定时间线喂给 AI 教练，建议存成 mock- 伪题目笔记（错题本笔记页可回看）。
 const mockAiBusy = ref(false), mockAiText = ref('');
-const renderedMockAi = computed(() => DOMPurify.sanitize(marked.parse(normalizeMathDelimiters(mockAiText.value)) as string));
+const renderedMockAi = computed(() => renderMarkdown(normalizeMathDelimiters(mockAiText.value)));
 async function generateMockReview() {
   const ms = mockSummary.value;
   if (!ms || mockAiBusy.value) return;
@@ -432,8 +433,6 @@ const showProfile = ref(false), menuOpen = ref(false), profileSection=ref('accou
 const profileForm = ref({ name: '', email: '', anonymous: false });
 const passwordForm = ref({ current: '', next: '', confirm: '' });
 const cfHandleInput = ref(''), cfChallenge = ref(''), cfChallengeCode = ref(''), cfMinutes = ref(15);
-let pendingOperations=0;
-async function perform<T>(fn: () => Promise<T>):Promise<T|undefined> { error.value=''; pendingOperations++; busy.value=true; try { return await fn(); } catch(e) { error.value=e instanceof Error?e.message:String(e); } finally { busy.value=--pendingOperations>0; } }
 async function loadList() { problems.value = await api('/problems'); }
 // 提交记录的 CF 式筛选：范围（全部/我的）× 判定 × 题目，由服务端完成过滤。
 const historyScope = ref<'all' | 'mine'>('all'), historyStatus = ref('all'), historyProblem = ref('all');
@@ -518,10 +517,10 @@ async function removeComment(row: ClarificationView, commentId: string) {
 // 官方帖（声明/题解）markdown 渲染表：id → 消毒后的 html。
 const renderedDiscussions = computed(() => {
   const map = new Map<string, string>();
-  for (const c of discussions.value) if (c.official || c.isAnnouncement) map.set(c.id, DOMPurify.sanitize(marked.parse(normalizeMathDelimiters(c.question)) as string));
+  for (const c of discussions.value) if (c.official || c.isAnnouncement) map.set(c.id, renderMarkdown(normalizeMathDelimiters(c.question)));
   return map;
 });
-const renderedDiscussionAnswer = (c: ClarificationView) => DOMPurify.sanitize(marked.parse(normalizeMathDelimiters(c.answer)) as string);
+const renderedDiscussionAnswer = (c: ClarificationView) => renderMarkdown(normalizeMathDelimiters(c.answer));
 // —— CF 式评论树：按父级链计算深度，DFS 顺序平铺 + 缩进；每条可「回复」，回复框锚在被回复的那条下面 ——
 const replyTarget = ref<{ postId: string; commentId: string; name: string }>(), replyDraft = ref('');
 const commentTree = (row: ClarificationView) => {
@@ -553,7 +552,6 @@ function exportStandingsCsv() {
 const pad2 = (n: number) => String(n).padStart(2, '0');
 const formatDuration = (ms: number) => { const s = Math.max(0, Math.floor(ms / 1000)); return `${pad2(Math.floor(s / 3600))}:${pad2(Math.floor(s % 3600 / 60))}:${pad2(s % 60)}`; };
 const untilText = (iso: string) => { const ms = new Date(iso).getTime() - nowMs.value; return ms <= 0 ? '即将开始' : formatDuration(ms); };
-const fmtTime = (iso: string) => new Date(iso).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 // 封榜格：本人（或管理端）看到真实判定，他人只见「?提交次数」；特殊颜色标识冻结。
 const cellText = (c: StandingsCell, own?: boolean) => c.frozen && !own && !c.accepted ? '?' + (c.attempts || '') : c.pending && !c.accepted ? '…' : c.accepted ? (c.attempts > 1 ? '+' + c.attempts : '+') : c.attempts > 0 ? '-' + c.attempts : '';
 async function copySample(text: string, key: string) {

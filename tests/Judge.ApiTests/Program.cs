@@ -10,6 +10,7 @@ using Judge.Server;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
 
 string root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../"));
 string evidence = Path.Combine(root, "artifacts", "api-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
@@ -143,6 +144,8 @@ async Task<Process> Start(int serverPort=port, Dictionary<string,string>? extraE
 {
     var si=new ProcessStartInfo("dotnet"){WorkingDirectory=root,UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
     si.ArgumentList.Add(serverDll);si.Environment["ACM_ROOT"]=root;si.Environment["ACM_DATA"]=evidence;si.Environment["ACM_PORT"]=serverPort.ToString();si.Environment["ACM_TOKEN"]="main-test-token";
+    // 测试服务器固定用 UTC 切日：现有的「今天 / 连续天数」断言都按 UTC 写；站点时区另有 +480 的专门断言。
+    si.Environment["ACM_TZ_OFFSET"]="0";
     if(extraEnv!=null) foreach(var (k,v) in extraEnv) si.Environment[k]=v;
     var process=Process.Start(si)!;
     if (serverPort==port) server=process;
@@ -166,6 +169,13 @@ async Task<JsonNode> Wait(string id,string? until=null)
 {
     for(int i=0;i<600;i++) { var r=await Request("GET","/submissions/"+id);string status=r["submission"]!["status"]!.GetValue<string>();if(until==status||!JudgeQueue.IsActive(status))return r;await Task.Delay(100); }
     throw new Exception("Submission timed out");
+}
+// 以选手身份提交（谁、哪道题、什么源码）：返回提交 id，判定由调用方 Wait。
+async Task<string> SubmitAs(HttpClient who,string pid,string src)
+{
+    using var req=new HttpRequestMessage(HttpMethod.Post,"/api/submissions"){Content=new StringContent(Json.Write(new{problemId=pid,source=src}),Encoding.UTF8,"application/json")};
+    using var response=await who.SendAsync(req); response.EnsureSuccessStatusCode();
+    return JsonNode.Parse(await response.Content.ReadAsStringAsync())!["id"]!.GetValue<string>();
 }
 try
 {
@@ -305,6 +315,22 @@ try
         string stream=await response.Content.ReadAsStringAsync();File.WriteAllText(Path.Combine(evidence,"events.txt"),stream);Assert(stream.Contains("data:")&&stream.Contains("\"status\":\"AC\""),"SSE reaches terminal AC");
     }
     Assert((await Wait(id))["result"]!["status"]!.GetValue<string>()=="AC","real worker submission AC");
+    // —— 沙箱环境隔离 + 提交目录布局：环境里的令牌不下发；work 评完即删；toolkit 共享快照；meta.json 边车 ——
+    {
+        var envProbe=Examples.All()[0] with {Id="",Title="Env probe",Published=false,Rating=0,Tests=[new("01","x\n","<unset>\n")]};
+        envProbe.Id=(await Request("POST","/problems",envProbe))["id"]!.GetValue<string>();
+        var envSubmission=await Request("POST","/submissions",new{problemId=envProbe.Id,source="#include <cstdlib>\n#include <iostream>\nint main(){const char* token=std::getenv(\"ACM_TOKEN\");std::cout<<(token?token:\"<unset>\")<<std::endl;}",purpose="verify"});
+        string envId=envSubmission["id"]!.GetValue<string>();
+        Assert((await Wait(envId))["result"]!["status"]!.GetValue<string>()=="AC","the contestant program does not inherit ACM_TOKEN from the server environment (it reads <unset>)");
+        string envDir=Path.Combine(evidence,"submissions",envId);
+        Assert(!Directory.Exists(Path.Combine(envDir,"work")),"the work tree (per-test copies, binaries) is removed once the verdict is in");
+        Assert(!Directory.Exists(Path.Combine(envDir,"toolkit"))&&File.Exists(Path.Combine(envDir,"meta.json"))&&File.Exists(Path.Combine(envDir,"source.cpp")),"submissions reference the shared toolkit snapshot and carry a meta.json sidecar");
+        Assert(Directory.GetDirectories(Path.Combine(evidence,"toolkit")).Length==1,"toolkit files are frozen once per content, not copied per submission");
+        var meta=JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(envDir,"meta.json")))!;
+        Assert(meta["title"]!.GetValue<string>()=="Env probe"&&meta["testCount"]!.GetValue<int>()==1,"meta.json holds the public context fields");
+        Assert(JsonNode.Parse(await (await client.GetAsync("/api/submissions/"+envId)).Content.ReadAsStringAsync())!["context"]!["title"]!.GetValue<string>()=="Env probe","the submission context is served from meta.json");
+        await Request("DELETE","/problems/"+envProbe.Id);
+    }
     // 整题重测：历史提交用含强化数据的当前快照重判（cases 覆盖 3 个测试点）。
     var requeued=(await Request("POST","/problems/"+p.Id+"/rejudge-all"))["requeued"]!.GetValue<int>();
     Assert(requeued>=1,"rejudge-all requeues the problem's submissions");
@@ -373,6 +399,7 @@ try
     await Request("DELETE","/users/"+setterId);
     var scrubbed=await Request("GET","/contests/"+rosterContest);
     Assert(scrubbed["setters"]!.AsArray().Count==0&&scrubbed["testers"]!.AsArray().Count==0&&(await Request("GET","/problems")).AsArray().First(n=>n!["id"]!.GetValue<string>()==reveal.Id)!["authorName"]!.GetValue<string>()=="","deleting a setter account clears problem attribution and contest rosters");
+    Assert((await Request("GET","/problems")).AsArray().First(n=>n!["id"]!.GetValue<string>()==reveal.Id)!["authorId"]!.GetValue<string>()==""&&(await Request("GET","/problems/"+reveal.Id))["authorId"]!.GetValue<string>()=="","deleting a setter clears the author in the summary and the stored body alike");
     await Request("DELETE","/contests/"+rosterContest);
     p.Tests[0]=p.Tests[0] with {Answer="999"};await Request("PUT","/problems/"+p.Id,p);
     string repeat=(await Request("POST","/submissions/"+id+"/rejudge"))["id"]!.GetValue<string>();
@@ -514,7 +541,7 @@ try
     });
     Environment.SetEnvironmentVariable("ACM_CF_PAGE","http://127.0.0.1:"+cfPort);
     Environment.SetEnvironmentVariable("ACM_CF_API","http://127.0.0.1:"+cfPort);
-    authServer=await Start(27125,new Dictionary<string,string>{["ACM_RATE_LIMIT"]="2",["ACM_ALLOWED_HOSTS"]="judge.example.com",["ACM_TOKEN"]="unit-test-token",["ACM_DATA"]=Path.Combine(evidence,"auth-data"),["ACM_CF_API"]="http://127.0.0.1:"+cfPort,["ACM_CF_PAGE"]="http://127.0.0.1:"+cfPort});
+    authServer=await Start(27125,new Dictionary<string,string>{["ACM_RATE_LIMIT"]="2",["ACM_ALLOWED_HOSTS"]="judge.example.com",["ACM_TOKEN"]="unit-test-token",["ACM_DATA"]=Path.Combine(evidence,"auth-data"),["ACM_CF_API"]="http://127.0.0.1:"+cfPort,["ACM_CF_PAGE"]="http://127.0.0.1:"+cfPort,["ACM_TZ_OFFSET"]="480"});
     using var authClient=new HttpClient(new HttpClientHandler{UseProxy=false}){BaseAddress=new Uri("http://127.0.0.1:27125"),Timeout=TimeSpan.FromSeconds(30)};
     async Task<HttpResponseMessage> Send(string method,string path,string? host=null,string? origin=null,string? bearer=null)
     {
@@ -533,6 +560,11 @@ try
     Assert((await Send("GET","/api/problems",host:"evil.example.net")).StatusCode==HttpStatusCode.Forbidden,"unknown host rejected");
     Assert((await Send("GET","/api/problems",origin:"https://judge.example.com")).StatusCode==HttpStatusCode.OK,"allowlisted origin accepted");
     Assert((await Send("GET","/api/problems",origin:"https://evil.example.net")).StatusCode==HttpStatusCode.Forbidden,"foreign origin rejected");
+    // —— 站点时区：这台实例设了 ACM_TZ_OFFSET=480，「今天」按 UTC+8 切分；features（匿名可用）把同一偏移交给前端 ——
+    using(var tzFeatures=await Send("GET","/api/features"))
+        Assert(JsonNode.Parse(await tzFeatures.Content.ReadAsStringAsync())!["tzOffsetMinutes"]!.GetValue<int>()==480,"features expose the configured site timezone offset");
+    using(var tzDaily=await Send("GET","/api/daily",bearer:"unit-test-token"))
+        Assert(JsonNode.Parse(await tzDaily.Content.ReadAsStringAsync())!["date"]!.GetValue<string>()==DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd"),"daily resolves today in the site timezone");
     // —— 用户账号体系：注册 / 唯一性 / 登录 / 会话 / 匿名开关 / CF 挑战绑定 / 双榜 / 管理端 ——
     using var userClient=new HttpClient(new HttpClientHandler{UseProxy=false}){BaseAddress=new Uri("http://127.0.0.1:27125"),Timeout=TimeSpan.FromSeconds(30)};
     async Task<HttpResponseMessage> SendUser(string method,string path,object? body=null)
@@ -622,19 +654,24 @@ try
         bool challengeRejected=false;
         try { await CodeforcesScrape.ScrapeAsync("2000B"); } catch(InvalidDataException ex) { challengeRejected=ex.Message.Contains("页面里没有找到题目内容"); }
         Assert(challengeRejected,"a 200-status challenge page fails parsing without a fallback");
-        // —— web-scraper 回退层：罐头 .bat 桩（忽略参数、输出固定 JSON） ——
+        // —— web-scraper 回退层：罐头桩脚本（忽略参数、输出固定 JSON）；Windows 用 .bat，其它平台用带 shebang 的 .sh ——
         string fixtureHtml=File.ReadAllText(Path.Combine(root,"tests","fixtures","cf-problem.html"));
         string scraperDir=Path.Combine(evidence,"scraper-stub"); Directory.CreateDirectory(scraperDir);
         string okJson=Path.Combine(scraperDir,"ok.json");
         File.WriteAllText(okJson,Json.Write(new{success=true,status=200,html=fixtureHtml,finalUrl="",error=""}));
-        string okBat=Path.Combine(scraperDir,"scraper-ok.bat");
-        // %~dp0 运行时展开为 bat 所在目录：bat 内容保持纯 ASCII（cmd 按 GBK 读 bat，字面中文路径会乱码）。
-        File.WriteAllText(okBat,"@echo off\r\ntype \"%~dp0ok.json\"\r\n");
+        // 桩脚本输出同目录的 JSON：.bat 用 %~dp0 定位（内容保持纯 ASCII，cmd 按 GBK 读 bat，字面中文路径会乱码）；
+        // .sh 用 dirname "$0"，并带上可执行位（服务端直接 exec 启动器，不经过 shell）。
+        string Stub(string name,string json)
+        {
+            string path=Path.Combine(scraperDir,name+(OperatingSystem.IsWindows()?".bat":".sh"));
+            if (OperatingSystem.IsWindows()) File.WriteAllText(path,"@echo off\r\ntype \"%~dp0"+json+"\"\r\n");
+            else { File.WriteAllText(path,"#!/bin/sh\ncat \"$(dirname \"$0\")/"+json+"\"\n"); ExecBit.Set(path); }
+            return path;
+        }
         string failJson=Path.Combine(scraperDir,"fail.json");
         File.WriteAllText(failJson,Json.Write(new{success=false,status=403,html="",finalUrl="",error="安全校验拒绝（罐头失败响应）"}));
-        string failBat=Path.Combine(scraperDir,"scraper-fail.bat");
-        File.WriteAllText(failBat,"@echo off\r\ntype \"%~dp0fail.json\"\r\n");
-        Environment.SetEnvironmentVariable("ACM_SCRAPER",okBat);
+        string okStub=Stub("scraper-ok","ok.json"),failStub=Stub("scraper-fail","fail.json");
+        Environment.SetEnvironmentVariable("ACM_SCRAPER",okStub);
         CodeforcesScrape.ResetThrottle();
         // 200 挑战页：curl「成功」但解析不出题面 → 解析失败补试回退后恢复。
         var challengeScraped=await CodeforcesScrape.ScrapeAsync("2000B", default, evidence);
@@ -642,7 +679,7 @@ try
         CodeforcesScrape.ResetThrottle();
         var fallbackScraped=await CodeforcesScrape.ScrapeAsync("403B", default, evidence);
         Assert(fallbackScraped.Title=="Secret String Patterns（CF403B）","the web-scraper fallback recovers a 403 page from the canned stub: content from the fixture, label from the query");
-        Environment.SetEnvironmentVariable("ACM_SCRAPER",failBat);
+        Environment.SetEnvironmentVariable("ACM_SCRAPER",failStub);
         CodeforcesScrape.ResetThrottle();
         bool mergedError=false; string mergedMessage="";
         try { await CodeforcesScrape.ScrapeAsync("403B", default, evidence); } catch(InvalidDataException ex) { mergedError=true; mergedMessage=ex.Message; }
@@ -697,6 +734,39 @@ try
     await SendUser("POST","/api/users/logout");
     using(var afterLogout=await SendUser("GET","/api/users/me"))
         Assert(JsonNode.Parse(await afterLogout.Content.ReadAsStringAsync())!["user"]==null,"logout clears the session");
+    // —— 改密码与解绑 Codeforces：用一个一次性账号走完，结束后删掉，不影响后面的用例 ——
+    {
+        string tempId;
+        using(var tempReg=await SendUser("POST","/api/users/register",new{studentId="230003",name="王二",email="wang2@stu.edu.cn",password="pass123456"}))
+        {
+            tempReg.EnsureSuccessStatusCode();
+            tempId=JsonNode.Parse(await tempReg.Content.ReadAsStringAsync())!["user"]!["id"]!.GetValue<string>();
+        }
+        Assert((await SendUser("POST","/api/users/me/password",new{currentPassword="wrong-pass",newPassword="newpass123456"})).StatusCode==HttpStatusCode.BadRequest,"password change rejects a wrong current password");
+        Assert((await SendUser("POST","/api/users/me/password",new{currentPassword="pass123456",newPassword="123"})).StatusCode==HttpStatusCode.BadRequest,"password change enforces the password rules");
+        Assert((await SendUser("POST","/api/users/me/password",new{currentPassword="pass123456",newPassword="newpass123456"})).StatusCode==HttpStatusCode.OK,"password change accepts the current password");
+        Assert((await SendUser("POST","/api/users/login",new{studentId="230003",password="pass123456"})).StatusCode==HttpStatusCode.Unauthorized,"the old password stops working after a change");
+        Assert((await SendUser("POST","/api/users/login",new{studentId="230003",password="newpass123456"})).StatusCode==HttpStatusCode.OK,"the new password signs in");
+        string savedLastName=cfLastName,unbindCode="";
+        using(var unbindChallenge=await SendUser("POST","/api/users/me/codeforces",new{handle="cf_wang"}))
+        {
+            unbindChallenge.EnsureSuccessStatusCode();
+            unbindCode=JsonNode.Parse(await unbindChallenge.Content.ReadAsStringAsync())!["code"]!.GetValue<string>();
+        }
+        cfLastName=unbindCode;
+        using(var unbindVerify=await SendUser("POST","/api/users/me/codeforces/verify",new{code=unbindCode})) unbindVerify.EnsureSuccessStatusCode();
+        cfLastName=savedLastName;
+        using(var unbound=await SendUser("DELETE","/api/users/me/codeforces"))
+        {
+            unbound.EnsureSuccessStatusCode();
+            var user=JsonNode.Parse(await unbound.Content.ReadAsStringAsync())!["user"]!;
+            Assert(user["cfHandle"]!.GetValue<string>()==""&&user["cfRating"]==null,"unbind clears the Codeforces handle and rating");
+        }
+        Assert(JsonNode.Parse(await (await SendUser("GET","/api/leaderboard")).Content.ReadAsStringAsync())!["cf"]!.AsArray().All(n=>n!["userId"]!.GetValue<string>()!=tempId),"an unbound user leaves the Codeforces board");
+        await SendUser("POST","/api/users/logout");
+        using(var tempDelete=await Send("DELETE","/api/users/"+tempId,bearer:"unit-test-token"))
+            Assert(tempDelete.StatusCode==HttpStatusCode.NoContent,"the disposable account is removed again");
+    }
     async Task<HttpResponseMessage> SubmitAuth()
     {
         var req=new HttpRequestMessage(HttpMethod.Post,"http://127.0.0.1:27125/api/submissions");
@@ -704,15 +774,28 @@ try
         req.Content=new StringContent(Json.Write(new{problemId="does-not-exist",source="int main(){}"}),Encoding.UTF8,"application/json");
         return await authClient.SendAsync(req);
     }
+    // —— 对拍限流：与提交分开记账（同一 IP 的对拍额度用尽后，提交额度不受影响） ——
+    {
+        string authProblem=JsonNode.Parse(await (await Send("GET","/api/problems")).Content.ReadAsStringAsync())!.AsArray().First(n=>n!["mode"]!.GetValue<string>()=="Standard")["id"]!.GetValue<string>();
+        async Task<HttpResponseMessage> BruteAuth()
+        {
+            var req=new HttpRequestMessage(HttpMethod.Post,"http://127.0.0.1:27125/api/problems/"+authProblem+"/brute"){Content=new StringContent(Json.Write(new{source=Examples.Sum}),Encoding.UTF8,"application/json")};
+            req.Headers.Host="judge.example.com";
+            return await authClient.SendAsync(req);
+        }
+        Assert((await BruteAuth()).StatusCode==HttpStatusCode.OK,"rate limit lets the first brute run through");
+        Assert((await BruteAuth()).StatusCode==HttpStatusCode.OK,"rate limit lets the second brute run through");
+        Assert((await BruteAuth()).StatusCode==HttpStatusCode.TooManyRequests,"rate limit blocks the third brute run");
+    }
     Assert((await SubmitAuth()).StatusCode==HttpStatusCode.NotFound,"rate limit lets the first submissions through");
     Assert((await SubmitAuth()).StatusCode==HttpStatusCode.NotFound,"rate limit lets the second submission through");
     Assert((await SubmitAuth()).StatusCode==HttpStatusCode.TooManyRequests,"rate limit blocks the third submission");
     authServer.Kill();await authServer.WaitForExitAsync();authServer.Dispose();authServer=null;
     // 选手 OJ 端：全站强制登录 + 发布可见性 —— 未发布题目对选手完全隐形，发布后立即出现在题库与比赛里。
-    // 绑定 0.0.0.0 并经本机局域网 IP 连接，让请求真正走"远程选手"路径（回环会被视为本机管理员）。
-    var lanIp=(await Dns.GetHostEntryAsync(Dns.GetHostName())).AddressList.FirstOrDefault(a=>a.AddressFamily==System.Net.Sockets.AddressFamily.InterNetwork&&!IPAddress.IsLoopback(a)) ?? throw new Exception("no LAN IPv4 for remote simulation");
-    ojServer=await Start(27126,new Dictionary<string,string>{["ACM_HOST"]="0.0.0.0",["ACM_ALLOWED_HOSTS"]="oj.example.edu,"+lanIp.ToString(),["ACM_TOKEN"]="oj-test-token",["ACM_DATA"]=Path.Combine(evidence,"oj-data")});
-    using var ojClient=new HttpClient(new HttpClientHandler{UseProxy=false}){BaseAddress=new Uri($"http://{lanIp}:27126"),Timeout=TimeSpan.FromSeconds(60)};
+    // 这台实例只放行 Host: oj.example.edu，请求一律带这个 Host 走回环（本机回环不再等于管理员，不必借局域网 IP；
+    // CI 的共享 runner 也未必有非回环 IPv4）。
+    ojServer=await Start(27126,new Dictionary<string,string>{["ACM_ALLOWED_HOSTS"]="oj.example.edu",["ACM_TOKEN"]="oj-test-token",["ACM_DATA"]=Path.Combine(evidence,"oj-data")});
+    using var ojClient=new HttpClient(new HttpClientHandler{UseProxy=false}){BaseAddress=new Uri("http://127.0.0.1:27126"),Timeout=TimeSpan.FromSeconds(60)};
     async Task<HttpResponseMessage> SendOj(string method,string path,string? host="oj.example.edu",string? bearer=null,object? body=null)
     {
         var req=new HttpRequestMessage(new HttpMethod(method),$"{ojClient.BaseAddress.ToString().TrimEnd('/')}{path}");
@@ -845,15 +928,15 @@ try
     string ratedContest=(await Request("POST","/contests",new{title="结算赛",problemIds=new[]{sp.Id},startsAt=DateTimeOffset.UtcNow.AddSeconds(-30).ToString("O"),endsAt=DateTimeOffset.UtcNow.AddMinutes(3).ToString("O"),rated=true}))["id"]!.GetValue<string>();
     using var peerClient=new HttpClient(new HttpClientHandler{UseProxy=false}){BaseAddress=client.BaseAddress,Timeout=TimeSpan.FromSeconds(60)};
     using(var peerReg=await peerClient.PostAsync("/api/users/register",new StringContent(Json.Write(new{studentId="230101",name="赵七",email="qi@stu.edu.cn",password="pass123456"}),Encoding.UTF8,"application/json"))) peerReg.EnsureSuccessStatusCode();
-    async Task<string> SubmitAs(HttpClient who,string source)
+    // 以选手（peerClient，赵七）身份发 JSON 请求；body 为 null 时不带请求体。
+    async Task<HttpResponseMessage> PeerJson(string method,string path,object? body=null)
     {
-        using var req=new HttpRequestMessage(HttpMethod.Post,"/api/submissions"){Content=new StringContent(Json.Write(new{problemId=sp.Id,source}),Encoding.UTF8,"application/json")};
-        using var response=await who.SendAsync(req); response.EnsureSuccessStatusCode();
-        return JsonNode.Parse(await response.Content.ReadAsStringAsync())!["id"]!.GetValue<string>();
+        using var req=new HttpRequestMessage(new HttpMethod(method),path){Content=body==null?null:new StringContent(Json.Write(body),Encoding.UTF8,"application/json")};
+        return await peerClient.SendAsync(req);
     }
-    string wangAc=await SubmitAs(memberClient,Examples.Sum);
-    string peerWa=await SubmitAs(peerClient,"#include <iostream>\nint main(){std::cout<<41<<std::endl;}");
-    string peerAc=await SubmitAs(peerClient,Examples.Sum);
+    string wangAc=await SubmitAs(memberClient,sp.Id,Examples.Sum);
+    string peerWa=await SubmitAs(peerClient,sp.Id,"#include <iostream>\nint main(){std::cout<<41<<std::endl;}");
+    string peerAc=await SubmitAs(peerClient,sp.Id,Examples.Sum);
     Assert((await Wait(wangAc))["result"]!["status"]!.GetValue<string>()=="AC","standings fixture: first contestant AC");
     Assert((await Wait(peerWa))["result"]!["status"]!.GetValue<string>()=="WA","standings fixture: second contestant WA first");
     Assert((await Wait(peerAc))["result"]!["status"]!.GetValue<string>()=="AC","standings fixture: second contestant then AC");
@@ -1027,21 +1110,15 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
         var contribution2=JsonNode.Parse(await (await memberClient.GetAsync("/api/users/me")).Content.ReadAsStringAsync())!["user"]!["contribution"]!.GetValue<int>();
         Assert(contribution2==contribution,"training medal grant is idempotent");
         // —— 年度勋章：年内正赛+月赛+娱乐赛各一场有效 AC；缺一类不授予 ——
-        async Task<string> SubmitProblem(HttpClient who,string pid,string src)
-        {
-            using var req=new HttpRequestMessage(HttpMethod.Post,"/api/submissions"){Content=new StringContent(Json.Write(new{problemId=pid,source=src}),Encoding.UTF8,"application/json")};
-            using var response=await who.SendAsync(req); response.EnsureSuccessStatusCode();
-            return JsonNode.Parse(await response.Content.ReadAsStringAsync())!["id"]!.GetValue<string>();
-        }
         string monthlyC=(await Request("POST","/contests",new{title="月度赛",kind="monthly",problemIds=new[]{sp.Id},startsAt=DateTimeOffset.UtcNow.AddMinutes(-30).ToString("O"),endsAt=DateTimeOffset.UtcNow.AddMinutes(10).ToString("O")}))["id"]!.GetValue<string>();
         string funC=(await Request("POST","/contests",new{title="娱乐赛",kind="fun",problemIds=new[]{sp.Id},startsAt=DateTimeOffset.UtcNow.AddMinutes(-30).ToString("O"),endsAt=DateTimeOffset.UtcNow.AddMinutes(10).ToString("O")}))["id"]!.GetValue<string>();
-        string monthlyAc=await SubmitAs(memberClient,Examples.Sum);
-        string funAc=await SubmitAs(memberClient,Examples.Sum);
+        string monthlyAc=await SubmitAs(memberClient,sp.Id,Examples.Sum);
+        string funAc=await SubmitAs(memberClient,sp.Id,Examples.Sum);
         Assert((await Wait(monthlyAc))["result"]!["status"]!.GetValue<string>()=="AC","monthly fixture reaches AC");
         Assert((await Wait(funAc))["result"]!["status"]!.GetValue<string>()=="AC","fun fixture reaches AC");
         using var rookieClient=new HttpClient(new HttpClientHandler{UseProxy=false}){BaseAddress=client.BaseAddress,Timeout=TimeSpan.FromSeconds(60)};
         using(var rookieReg=await rookieClient.PostAsync("/api/users/register",new StringContent(Json.Write(new{studentId="230102",name="李八",email="li8@stu.edu.cn",password="pass123456"}),Encoding.UTF8,"application/json"))) rookieReg.EnsureSuccessStatusCode();
-        string rookieAc=await SubmitProblem(rookieClient,sp.Id,Examples.Sum);
+        string rookieAc=await SubmitAs(rookieClient,sp.Id,Examples.Sum);
         Assert((await Wait(rookieAc))["result"]!["status"]!.GetValue<string>()=="AC","rookie fun fixture reaches AC");
         // 收窗：把两场比赛改为刚刚结束（提交都在窗口内），先留缓冲确保提交早于结束时刻，结算前构造完成
         await Task.Delay(2200);
@@ -1072,19 +1149,28 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
         Assert((await Request("GET","/honors")).AsArray().Any(n=>n!["name"]!.GetValue<string>()=="临时勋章二"),"honor defs update round trip");
         await Request("DELETE","/honors/"+scratchId);
         Assert(!(await Request("GET","/honors")).AsArray().Any(n=>n!["name"]!.GetValue<string>()=="临时勋章二"),"honor defs delete round trip");
+        // —— 撤销授予：删掉这条授予后荣誉墙立即消失；重复撤销 404；选手无权 ——
+        string grantedId=(await Request("GET","/users/"+memberId+"/honors")).AsArray().First(n=>n!["honorId"]!.GetValue<string>()==titleDefId)!["id"]!.GetValue<string>();
+        using(var rookieRevoke=new HttpRequestMessage(HttpMethod.Delete,"/api/userHonors/"+grantedId))
+            Assert((await rookieClient.SendAsync(rookieRevoke)).StatusCode==HttpStatusCode.Unauthorized,"revoking a granted honor is admin-only");
+        using(var revoked=await client.DeleteAsync("/api/userHonors/"+grantedId))
+            Assert(revoked.StatusCode==HttpStatusCode.NoContent&&!JsonNode.Parse(await (await memberClient.GetAsync("/api/users/me")).Content.ReadAsStringAsync())!["honors"]!.AsArray().Any(n=>n!["id"]!.GetValue<string>()==grantedId),"revoking a grant removes it from the honor wall");
+        Assert((await client.DeleteAsync("/api/userHonors/"+grantedId)).StatusCode==HttpStatusCode.NotFound,"revoking an already removed grant answers 404");
+        // 重新授予，后面的用例沿用「王五持有这枚头衔荣誉」的状态。
+        await Request("POST","/honors/grant",new{honorId=titleDefId,userId=memberId});
         // —— 代码查重：同题同源码 → 1 对（阈值仍命中）；异源码 → 0 对；非管理员 401 ——
         var plA=Examples.All()[0] with {Id="",Title="查重样本A",Published=true,Rating=800,Tests=[new("01","20 22\n","42\n")]};
         plA.Id=(await Request("POST","/problems",plA))["id"]!.GetValue<string>();
         var plB=Examples.All()[0] with {Id="",Title="查重样本B",Published=true,Rating=800,Tests=[new("01","20 22\n","42\n")]};
         plB.Id=(await Request("POST","/problems",plB))["id"]!.GetValue<string>();
-        string plA1=await SubmitProblem(memberClient,plA.Id,Examples.Sum);
-        string plA2=await SubmitProblem(peerClient,plA.Id,Examples.Sum);
+        string plA1=await SubmitAs(memberClient,plA.Id,Examples.Sum);
+        string plA2=await SubmitAs(peerClient,plA.Id,Examples.Sum);
         Assert((await Wait(plA1))["result"]!["status"]!.GetValue<string>()=="AC","plagiarism fixture A1 reaches AC");
         Assert((await Wait(plA2))["result"]!["status"]!.GetValue<string>()=="AC","plagiarism fixture A2 reaches AC");
         Assert((await Request("POST","/problems/"+plA.Id+"/plagiarism",new{}))["pairs"]!.AsArray().Count==1,"identical sources are reported as one pair");
         Assert((await Request("POST","/problems/"+plA.Id+"/plagiarism",new{threshold=0.99}))["pairs"]!.AsArray().Count==1,"the identical pair survives a stricter threshold");
-        string plB1=await SubmitProblem(memberClient,plB.Id,Examples.Sum);
-        string plB2=await SubmitProblem(peerClient,plB.Id,"#include <cstdio>\nint main(){int a,b;scanf(\"%d %d\",&a,&b);printf(\"%d\\n\",a+b);}");
+        string plB1=await SubmitAs(memberClient,plB.Id,Examples.Sum);
+        string plB2=await SubmitAs(peerClient,plB.Id,"#include <cstdio>\nint main(){int a,b;scanf(\"%d %d\",&a,&b);printf(\"%d\\n\",a+b);}");
         Assert((await Wait(plB1))["result"]!["status"]!.GetValue<string>()=="AC","plagiarism fixture B1 reaches AC");
         Assert((await Wait(plB2))["result"]!["status"]!.GetValue<string>()=="AC","plagiarism fixture B2 reaches AC");
         Assert((await Request("POST","/problems/"+plB.Id+"/plagiarism",new{}))["pairs"]!.AsArray().Count==0,"different sources produce no pair");
@@ -1128,9 +1214,19 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
     // —— 活动：打卡 streak、里程碑、一血、AK、每日一题（进程内纯逻辑 + HTTP 集成） ——
     {
         var today=DateOnly.FromDateTime(DateTimeOffset.UtcNow.UtcDateTime.Date);
-        Assert(HonorsAuto.ComputeStreak(new[]{DateTimeOffset.UtcNow,DateTimeOffset.UtcNow.AddDays(-1),DateTimeOffset.UtcNow.AddDays(-2)},today)==3,"streak counts consecutive UTC days");
-        Assert(HonorsAuto.ComputeStreak(new[]{DateTimeOffset.UtcNow.AddDays(-1)},today)==1,"streak falls back to yesterday when today has no activity");
-        Assert(HonorsAuto.ComputeStreak(new[]{DateTimeOffset.UtcNow.AddDays(-3)},today)==0,"a gap resets the streak");
+        Assert(HonorsAuto.ComputeStreak(new[]{DateTimeOffset.UtcNow,DateTimeOffset.UtcNow.AddDays(-1),DateTimeOffset.UtcNow.AddDays(-2)},today,0)==3,"streak counts consecutive UTC days");
+        Assert(HonorsAuto.ComputeStreak(new[]{DateTimeOffset.UtcNow.AddDays(-1)},today,0)==1,"streak falls back to yesterday when today has no activity");
+        Assert(HonorsAuto.ComputeStreak(new[]{DateTimeOffset.UtcNow.AddDays(-3)},today,0)==0,"a gap resets the streak");
+        // 站点时区：UTC 12-12 的 15:30 与 16:30 在 UTC+8 分属 12-12 与 12-13 两天——按 +480 是两连，按 UTC 只有一连。
+        var acrossMidnight=new[]{DateTimeOffset.Parse("2026-12-12T15:30:00Z"),DateTimeOffset.Parse("2026-12-12T16:30:00Z")};
+        Assert(HonorsAuto.ComputeStreak(acrossMidnight,new DateOnly(2026,12,13),SiteClock.DefaultOffsetMinutes)==2&&HonorsAuto.ComputeStreak(acrossMidnight,new DateOnly(2026,12,13),0)==1,"streak splits days in the site timezone instead of UTC");
+        // 站点时区取值：默认 UTC+8；settings.json 的 tzOffsetMinutes 优先；写坏了回落到默认。
+        string tzDir=Path.Combine(evidence,"tz-data");Directory.CreateDirectory(tzDir);
+        Assert(SiteClock.DayOf(tzDir,DateTimeOffset.Parse("2026-12-12T17:00:00Z"))==new DateOnly(2026,12,13),"site days default to UTC+8");
+        File.WriteAllText(Path.Combine(tzDir,"settings.json"),Json.Write(new{tzOffsetMinutes="60"}));
+        Assert(SiteClock.OffsetMinutes(tzDir)==60,"settings.json overrides the site timezone offset");
+        File.WriteAllText(Path.Combine(tzDir,"settings.json"),Json.Write(new{tzOffsetMinutes="not-a-number"}));
+        Assert(SiteClock.OffsetMinutes(tzDir)==SiteClock.DefaultOffsetMinutes,"an invalid tzOffsetMinutes falls back to the default");
         var activityStore=new Store(root,evidence);
         // 里程碑按「去重 AC 题数」计算：先造 9 道不同的题各 AC 一次（不触发），再补第 10 道（触发）。
         var msProblems=new List<Problem>();
@@ -1213,23 +1309,17 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
         sp2.Id=(await Request("POST","/problems",sp2))["id"]!.GetValue<string>();
         var ccpcStart=DateTimeOffset.UtcNow.AddSeconds(-2);
         string ccpcC=(await Request("POST","/contests",new{title="CCPC封榜赛",kind="formal",rated=false,freezeRule="ccpc",problemIds=new[]{sp.Id,sp2.Id},startsAt=ccpcStart.ToString("O"),endsAt=DateTimeOffset.UtcNow.AddMinutes(90).ToString("O")}))["id"]!.GetValue<string>();
-        async Task<string> CcpcSubmit(HttpClient who,string pid,string src)
-        {
-            using var req=new HttpRequestMessage(HttpMethod.Post,"/api/submissions"){Content=new StringContent(Json.Write(new{problemId=pid,source=src}),Encoding.UTF8,"application/json")};
-            using var response=await who.SendAsync(req); response.EnsureSuccessStatusCode();
-            return JsonNode.Parse(await response.Content.ReadAsStringAsync())!["id"]!.GetValue<string>();
-        }
-        string ccpcAc=await SubmitAs(memberClient,Examples.Sum);
+        string ccpcAc=await SubmitAs(memberClient,sp.Id,Examples.Sum);
         Assert((await Wait(ccpcAc))["result"]!["status"]!.GetValue<string>()=="AC","ccpc fixture: first contestant AC");
         string ccpcWrong="#include <iostream>\nint main(){std::cout<<41<<std::endl;}";
-        await CcpcSubmit(peerClient,sp.Id,ccpcWrong);
+        await SubmitAs(peerClient,sp.Id,ccpcWrong);
         var extraClients=new List<HttpClient>();
         var extraPwd=string.Concat("pass",123456.ToString());
         foreach(var pair in new[] { new[]{"230103","钱九"}, new[]{"230104","孙十"}, new[]{"230105","周十一"}, new[]{"230106","吴十二"} })
         {
             var c=new HttpClient(new HttpClientHandler{UseProxy=false}){BaseAddress=client.BaseAddress,Timeout=TimeSpan.FromSeconds(60)};
             using(var reg=await c.PostAsync("/api/users/register",new StringContent(Json.Write(new{studentId=pair[0],name=pair[1],email=pair[0]+"@stu.edu.cn",password=extraPwd}),Encoding.UTF8,"application/json"))) reg.EnsureSuccessStatusCode();
-            await CcpcSubmit(c,sp.Id,ccpcWrong);
+            await SubmitAs(c,sp.Id,ccpcWrong);
             extraClients.Add(c);
         }
         // 揭晓前：1 AC / 6 名参赛选手（<20% 且 <50）→ 选手榜单题号全部掩码；管理端始终可见。
@@ -1238,7 +1328,7 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
         Assert(ccpcBoard["problems"]!.AsArray().All(p=>p!["letter"]!.GetValue<string>()=="?"&&p!["title"]!.GetValue<string>()=="未揭晓"),"ccpc masks unrevealed problem letters for contestants");
         Assert((await Request("GET","/contests/"+ccpcC+"/standings"))["problems"]!.AsArray().Select(p=>p!["letter"]!.GetValue<string>()).OrderBy(x=>x).SequenceEqual(new[]{"A","B"}),"admin standings keep ccpc letters visible");
         // 第二个 AC 后：2/6 ≥ 20% → 该题（A）揭晓，另一题仍掩码。
-        string ccpcAc2=await SubmitAs(peerClient,Examples.Sum);
+        string ccpcAc2=await SubmitAs(peerClient,sp.Id,Examples.Sum);
         Assert((await Wait(ccpcAc2))["result"]!["status"]!.GetValue<string>()=="AC","ccpc fixture: second contestant AC");
         var revealedBoard=JsonNode.Parse(await (await memberClient.GetAsync("/api/contests/"+ccpcC+"/standings")).Content.ReadAsStringAsync())!;
         var revealedLetters=revealedBoard["problems"]!.AsArray().Select(p=>p!["letter"]!.GetValue<string>()).ToList();
@@ -1424,6 +1514,16 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
         var view=JsonNode.Parse(await peerViewsWang.Content.ReadAsStringAsync())!;
         Assert(peerViewsWang.StatusCode==HttpStatusCode.OK&&view["source"]!.GetValue<string>()==""&&view["canViewSource"]!.GetValue<bool>()==false,"submission source is author-only");
     }
+    // 他人的提交只给结果行：逐测试点输出 / 编译日志 / 通信记录对非作者与非管理员清空，判定与读数保留。
+    {
+        var redacted=JsonNode.Parse(await peerClient.GetStringAsync("/api/submissions/"+wangAc))!;
+        var foreignRuns=redacted["result"]!["cases"]!.AsArray().SelectMany(c=>c!["instances"]!.AsArray()).Select(i=>i!["run"]!).ToList();
+        Assert(foreignRuns.Count>0&&foreignRuns.All(r=>r["stdout"]!.GetValue<string>()==""&&r["stderr"]!.GetValue<string>()==""&&r["stdoutBase64"]!.GetValue<string>()==""),"other authors' program output stays private");
+        Assert(redacted["result"]!["cases"]!.AsArray().All(c=>c!["trace"]!.AsArray().Count==0)&&(redacted["result"]!["compileLog"]?.GetValue<string>()??"")=="","other authors' compile log and traces stay private");
+        Assert(redacted["result"]!["cases"]![0]!["verdict"]!.GetValue<string>()=="AC"&&redacted["result"]!["cases"]![0]!["cpuMs"]!=null,"verdicts and resource readings stay visible to others");
+        var ownDetail=JsonNode.Parse(await memberClient.GetStringAsync("/api/submissions/"+wangAc))!;
+        Assert(ownDetail["result"]!["cases"]!.AsArray().SelectMany(c=>c!["instances"]!.AsArray()).Any(i=>i!["run"]!["stdout"]!.GetValue<string>().Length>0),"the author still sees the program output");
+    }
     using(var ownView=await memberClient.GetAsync("/api/submissions/"+wangAc))
         Assert(JsonNode.Parse(await ownView.Content.ReadAsStringAsync())!["canViewSource"]!.GetValue<bool>()==true,"the author still sees their own source");
     using(var foreignCancel=await peerClient.PostAsync("/api/submissions/"+wangAc+"/cancel",null))
@@ -1472,11 +1572,6 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
     {
         string personalCompiler=ServerSettings.Compiler(evidence);
         using var anonPersonal=new HttpClient(new HttpClientHandler{UseProxy=false,UseCookies=false}){BaseAddress=client.BaseAddress};
-        async Task<HttpResponseMessage> PeerJson(string method,string path,object body)
-        {
-            using var req=new HttpRequestMessage(new HttpMethod(method),path){Content=new StringContent(Json.Write(body),Encoding.UTF8,"application/json")};
-            return await peerClient.SendAsync(req);
-        }
         async Task<int> ReviewNotifications()
         {
             var board=JsonNode.Parse(await (await peerClient.GetAsync("/api/notifications/me")).Content.ReadAsStringAsync())!;
@@ -1669,23 +1764,21 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
         if (server is { HasExited: false }) { server.Kill(); await server.WaitForExitAsync(); server.Dispose(); }
         server=await Start(port,new Dictionary<string,string>{["ACM_CF_PAGE"]="http://127.0.0.1:"+cfPort,["ACM_CF_API"]="http://127.0.0.1:"+cfPort});
         using var anonBridge=new HttpClient(new HttpClientHandler{UseProxy=false,UseCookies=false}){BaseAddress=client.BaseAddress};
-        async Task<HttpResponseMessage> BridgeJson(string method,string path,object? body=null)
-        {
-            using var req=new HttpRequestMessage(new HttpMethod(method),path){Content=body==null?null:new StringContent(Json.Write(body),Encoding.UTF8,"application/json")};
-            return await peerClient.SendAsync(req);
-        }
         // ① 未配置：status configured:false；sync 返回 not-configured
         Assert((await anonBridge.GetAsync("/api/review-bridge/status")).StatusCode==HttpStatusCode.Unauthorized,"bridge status requires authentication");
         var status0=JsonNode.Parse(await (await peerClient.GetAsync("/api/review-bridge/status")).Content.ReadAsStringAsync())!;
         Assert(status0["configured"]!.GetValue<bool>()==false,"bridge reports unconfigured by default");
-        var sync0=JsonNode.Parse(await (await BridgeJson("POST","/api/review-bridge/sync",new{})).Content.ReadAsStringAsync())!;
+        var sync0=JsonNode.Parse(await (await PeerJson("POST","/api/review-bridge/sync",new{})).Content.ReadAsStringAsync())!;
         Assert(sync0["result"]!.GetValue<string>()=="not-configured","sync without configuration reports not-configured");
         // ② 配置桩地址 → 手动同步导入 CF 计划题（AtCoder 项跳过），题单滚动为当日内容
         string bridgeCompiler=ServerSettings.Compiler(evidence);
         await Request("PUT","/settings",new Dictionary<string,string>{["compiler"]=bridgeCompiler,["parallelism"]="1",["reviewBridgeUrl"]=reviewUrl});
         var status1=JsonNode.Parse(await (await peerClient.GetAsync("/api/review-bridge/status")).Content.ReadAsStringAsync())!;
-        Assert(status1["configured"]!.GetValue<bool>()==true&&status1["judgeToken"]!.GetValue<string>().Length>=16,"bridge configured with a judge token");
-        var sync1=JsonNode.Parse(await (await BridgeJson("POST","/api/review-bridge/sync",new{})).Content.ReadAsStringAsync())!;
+        // HTTP JSON 省略 null 字段：选手拿到的 status 里要么没有 judgeToken，要么是显式 null。
+        Assert(status1["configured"]!.GetValue<bool>()==true&&(status1["judgeToken"] is null||status1["judgeToken"]!.GetValueKind()==System.Text.Json.JsonValueKind.Null),"bridge is configured and the judge token stays hidden from contestants");
+        var statusAdmin=JsonNode.Parse(await (await client.GetAsync("/api/review-bridge/status")).Content.ReadAsStringAsync())!;
+        Assert(statusAdmin["judgeToken"]!.GetValue<string>().Length>=16,"the admin sees the judge token on the bridge status");
+        var sync1=JsonNode.Parse(await (await PeerJson("POST","/api/review-bridge/sync",new{})).Content.ReadAsStringAsync())!;
         Assert(sync1["result"]!.GetValue<string>()=="synced","manual sync imports the daily plan");
         var summary1=sync1["summary"]!;
         Assert(summary1["items"]!.AsArray().Count(n=>n!["action"]!.GetValue<string>()=="imported")==2,"two CF plan items imported: "+summary1.ToJsonString());
@@ -1699,7 +1792,7 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
         var planList=JsonNode.Parse(await (await peerClient.GetAsync("/api/lists")).Content.ReadAsStringAsync())!.AsArray().First(n=>n!["title"]!.GetValue<string>()=="回解·每日计划")!;
         Assert(planList["count"]!.GetValue<int>()==2,"the daily plan list holds exactly today's CF items");
         // 幂等：当日重复同步不再抓题
-        var sync2=JsonNode.Parse(await (await BridgeJson("POST","/api/review-bridge/sync",new{})).Content.ReadAsStringAsync())!;
+        var sync2=JsonNode.Parse(await (await PeerJson("POST","/api/review-bridge/sync",new{})).Content.ReadAsStringAsync())!;
         Assert(sync2["result"]!.GetValue<string>()=="already-synced","repeat sync within the same plan date is deduplicated");
         // ③ AC 自动回写（autoComplete 默认开）：AC 后读路径挂点触发 attempts+review complete，重复触发不重复
         var bridgeProblem=Examples.All()[0] with {Id="",Title="回解桥重做题",Published=true,Rating=900,AuthorId=memberId,Tags=["CF1234:A"],Tests=[new("01","20 22\n","42\n")]};
@@ -1716,7 +1809,7 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
                 Assert((reviewBodies.GetValueOrDefault("attemptsBody:1234:A")??"").Contains("independent"),"attempt result is independent");
                 Assert((reviewBodies.GetValueOrDefault("reviewBody:1234:A")??"").Contains("mastered"),"review writeback marks mastered");
             }
-        using(var wb=await BridgeJson("POST","/api/review-bridge/writeback",new{problemId=bridgeProblem.Id}))
+        using(var wb=await PeerJson("POST","/api/review-bridge/writeback",new{problemId=bridgeProblem.Id}))
         {
             wb.EnsureSuccessStatusCode();
             Assert(JsonNode.Parse(await wb.Content.ReadAsStringAsync())!["result"]!.GetValue<string>()=="already-mastered","manual writeback is idempotent after mastering");
@@ -1736,7 +1829,7 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
                 Assert(reviewCalls.GetValueOrDefault("attempts:2345:C")>=1&&reviewCalls.GetValueOrDefault("review:2345:C")==0,"autoComplete=false records attempts only");
             }
         // ⑤ judge-data：令牌校验 + 按 CF key 的 AC 汇总
-        var judgeToken=status1["judgeToken"]!.GetValue<string>();
+        var judgeToken=statusAdmin["judgeToken"]!.GetValue<string>();
         Assert((await anonBridge.GetAsync("/api/review-bridge/judge-data")).StatusCode==HttpStatusCode.Unauthorized,"judge-data requires the bridge token");
         using(var badToken=new HttpRequestMessage(HttpMethod.Get,"/api/review-bridge/judge-data")){badToken.Headers.Authorization=new("Bearer","wrong-token");Assert((await anonBridge.SendAsync(badToken)).StatusCode==HttpStatusCode.Unauthorized,"judge-data rejects wrong tokens");}
         using(var goodToken=new HttpRequestMessage(HttpMethod.Get,"/api/review-bridge/judge-data"))
@@ -1747,7 +1840,7 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
         }
         // ⑥ 桩停掉：同步不可达、探测记录错误、OJ 其余功能不受影响
         await reviewApp.StopAsync();
-        var sync3=JsonNode.Parse(await (await BridgeJson("POST","/api/review-bridge/sync",new{})).Content.ReadAsStringAsync())!;
+        var sync3=JsonNode.Parse(await (await PeerJson("POST","/api/review-bridge/sync",new{})).Content.ReadAsStringAsync())!;
         Assert(sync3["result"]!.GetValue<string>()=="unreachable","sync reports unreachable when review is down");
         var statusDown=JsonNode.Parse(await (await peerClient.GetAsync("/api/review-bridge/status")).Content.ReadAsStringAsync())!;
         Assert(statusDown["connected"]!.GetValue<bool>()==false&&statusDown["lastError"]!.GetValue<string>()!.Length>0,"watcher records the outage");
@@ -1760,11 +1853,6 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
     }
     // —— 个人向第二批：模拟赛 / 错因标注 / CF 历史导入 / 对拍豁免 / 备份恢复 / AI 周报笔记 ——
     {
-        async Task<HttpResponseMessage> PeerJson(string method,string path,object body)
-        {
-            using var req=new HttpRequestMessage(new HttpMethod(method),path){Content=new StringContent(Json.Write(body),Encoding.UTF8,"application/json")};
-            return await peerClient.SendAsync(req);
-        }
         // —— 模拟赛：创建（running）→ running 拉榜 400 → AC → 时间窗拨到过去 → 总结/榜单/一血排除/列表过滤/删除 ——
         string mockId;
         using(var mockCreated=await PeerJson("POST","/api/mock-contests",new{title="VP 第一场",problemIds=new[]{sp.Id},durationMinutes=60}))
@@ -1805,6 +1893,15 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
         Assert(!JsonNode.Parse(await memberContests.Content.ReadAsStringAsync())!.AsArray().Any(c=>c!["id"]!.GetValue<string>()==mockId),"another user's mock stays out of the shared contest list");
         using var peerContests=await peerClient.GetAsync("/api/contests");
         Assert(JsonNode.Parse(await peerContests.Content.ReadAsStringAsync())!.AsArray().Any(c=>c!["id"]!.GetValue<string>()==mockId),"the creator still sees the mock in the contest list");
+        // 模拟赛列表：只返回本人的（别人看到空列表），未登录 401。
+        using(var peerMocks=await peerClient.GetAsync("/api/mock-contests"))
+        {
+            var mine=JsonNode.Parse(await peerMocks.Content.ReadAsStringAsync())!.AsArray();
+            Assert(peerMocks.StatusCode==HttpStatusCode.OK&&mine.Any(c=>c!["id"]!.GetValue<string>()==mockId&&c!["phase"]!.GetValue<string>()=="finished"),"the mock contest list returns the caller's own mocks");
+        }
+        Assert(JsonNode.Parse(await (await memberClient.GetAsync("/api/mock-contests")).Content.ReadAsStringAsync())!.AsArray().Count==0,"another user's mock contest list stays empty");
+        using(var anonMocks=new HttpClient(new HttpClientHandler{UseProxy=false,UseCookies=false}))
+            Assert((await anonMocks.GetAsync(client.BaseAddress+"api/mock-contests")).StatusCode==HttpStatusCode.Unauthorized,"the mock contest list requires authentication");
         using var foreignDelete=await memberClient.DeleteAsync("/api/mock-contests/"+mockId);
         Assert(foreignDelete.StatusCode==HttpStatusCode.Forbidden,"a non-owner cannot delete another user's mock");
         using var secondMock=await PeerJson("POST","/api/mock-contests",new{problemIds=new[]{sp.Id},durationMinutes=30});
@@ -1824,6 +1921,15 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
         using(var badReason=await PeerJson("POST","/api/review",new{problemId=reasonProblem.Id,reasons=new[]{"瞎写的"}}))
             Assert(badReason.StatusCode==HttpStatusCode.BadRequest,"reason labels outside the whitelist are rejected");
         await Request("DELETE","/problems/"+reasonProblem.Id);
+        // —— 权限收口（比赛模式）：驱动服务端出网抓取并写题库的 CF 接口只属于管理员与个人训练站 ——
+        Assert((await peerClient.GetAsync("/api/cf-contests/1234/preview")).StatusCode==HttpStatusCode.Forbidden,"cf contest preview is admin / personal-mode only in contest mode");
+        using(var cfSyncDenied=await PeerJson("POST","/api/cf-history/sync",new{handle="stubber"}))
+            Assert(cfSyncDenied.StatusCode==HttpStatusCode.Forbidden,"cf history sync is admin / personal-mode only in contest mode");
+        using(var cfImportDenied=await PeerJson("POST","/api/cf-history/import",new{key="1300:A"}))
+            Assert(cfImportDenied.StatusCode==HttpStatusCode.Forbidden,"cf history import is admin / personal-mode only in contest mode");
+        // 以下 CF 历史与 VP 流程是个人训练站的用法：切到个人模式后走完整路径（块尾还原比赛模式）。
+        string cfCompiler=ServerSettings.Compiler(evidence);
+        await Request("PUT","/settings",new Dictionary<string,string>{["compiler"]=cfCompiler,["parallelism"]="1",["personalMode"]="true"});
         // —— CF AC 历史导入（先清单后导入） ——
         Assert((await anonBridgePersonalGet()).StatusCode==HttpStatusCode.Unauthorized,"cf-history requires authentication");
         async Task<HttpResponseMessage> anonBridgePersonalGet() => await new HttpClient(new HttpClientHandler{UseProxy=false,UseCookies=false}){BaseAddress=client.BaseAddress}.GetAsync("/api/cf-history");
@@ -1917,6 +2023,85 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
             var mockNotes=JsonNode.Parse(await (await peerClient.GetAsync("/api/notes")).Content.ReadAsStringAsync())!;
             Assert(mockNotes.AsArray().Any(n=>n!["problemId"]!.GetValue<string>()=="mock-vp1"&&n!["title"]!.GetValue<string>()=="模拟赛复盘"&&n!["mockReview"]!.GetValue<bool>()),"mock review notes get a friendly title in the notes list");
         }
+        // —— 对拍与提交共用可见性门：草稿题对选手一律 404，管理员仍可对拍 ——
+        {
+            var draft=Examples.All()[0] with {Id="",Title="Draft brute target",Published=false,Rating=0,Tests=[new("01","20 22\n","42\n")]};
+            draft.Id=(await Request("POST","/problems",draft))["id"]!.GetValue<string>();
+            using(var draftBrute=await PeerJson("POST","/api/problems/"+draft.Id+"/brute",new{source=Examples.Sum}))
+                Assert(draftBrute.StatusCode==HttpStatusCode.NotFound,"brute treats unpublished problems as missing for contestants");
+            using(var draftSubmit=new HttpRequestMessage(HttpMethod.Post,"/api/submissions"){Content=new StringContent(Json.Write(new{problemId=draft.Id,source=Examples.Sum}),Encoding.UTF8,"application/json")})
+                Assert((await peerClient.SendAsync(draftSubmit)).StatusCode==HttpStatusCode.NotFound,"submit treats unpublished problems as missing for contestants");
+            using(var draftBruteAdmin=await client.PostAsync("/api/problems/"+draft.Id+"/brute",new StringContent(Json.Write(new{source=Examples.Sum}),Encoding.UTF8,"application/json")))
+            {
+                var draftBruteBody=JsonNode.Parse(await draftBruteAdmin.Content.ReadAsStringAsync())!;
+                Assert(draftBruteAdmin.IsSuccessStatusCode&&draftBruteBody["stopped"]!.GetValue<bool>()==false,"the admin can still brute-force a draft");
+            }
+            await Request("DELETE","/problems/"+draft.Id);
+        }
+        // 还原比赛模式。
+        await Request("PUT","/settings",new Dictionary<string,string>{["compiler"]=cfCompiler,["parallelism"]="1",["personalMode"]="false"});
+    }
+    // —— 题库摘要列：老库（只有 id + body）启动时补列并逐行回填；绕过 Store 直写的行在读到时补齐 ——
+    {
+        string legacyDir=Path.Combine(evidence,"legacy-data");Directory.CreateDirectory(legacyDir);
+        // 内置示例的 id 都是空的（保存时才分配），直写老库时自己给 id。
+        var legacyA=Examples.All()[1] with {Id="legacy-a",Title="Legacy A",Published=true,Rating=1300,AuthorId="legacy-author",Tags=["DP","旧库"]};
+        var legacyB=Examples.All()[2] with {Id="legacy-b",Title="Legacy B",Published=false,Rating=900};
+        void RawInsert(string id,string body)
+        {
+            using var raw=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Path.Combine(legacyDir,"judge.db")}.ToString());
+            raw.Open();using var cmd=raw.CreateCommand();
+            cmd.CommandText="INSERT INTO problems(id,body) VALUES($id,$body)";cmd.Parameters.AddWithValue("$id",id);cmd.Parameters.AddWithValue("$body",body);cmd.ExecuteNonQuery();
+        }
+        // 升级前的库结构：problems 只有 id 与 body 两列。
+        using(var raw=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Path.Combine(legacyDir,"judge.db")}.ToString()))
+        { raw.Open();using var cmd=raw.CreateCommand();cmd.CommandText="CREATE TABLE problems(id TEXT PRIMARY KEY, body TEXT NOT NULL)";cmd.ExecuteNonQuery(); }
+        RawInsert(legacyA.Id,Json.Write(legacyA));RawInsert(legacyB.Id,Json.Write(legacyB));
+        var summaries=new Store(root,legacyDir).ProblemSummaries();
+        Assert(summaries.Count==2&&summaries.Select(x=>x.Id).SequenceEqual(new[]{legacyA.Id,legacyB.Id}),"an upgraded library backfills every problem summary");
+        Assert(summaries[0].Title=="Legacy A"&&summaries[0].Published&&summaries[0].Rating==1300&&summaries[0].AuthorId=="legacy-author"&&summaries[0].Tags.SequenceEqual(new[]{"DP","旧库"})&&summaries[0].TestCount==legacyA.Tests.Count&&summaries[0].Limits==legacyA.Limits&&summaries[0].Mode==legacyA.Mode,"backfilled summaries carry title, flags, rating, author, tags, limits and test count");
+        Assert(!summaries[1].Published&&summaries[1].Rating==900&&summaries[1].AuthorId=="","backfilled summaries keep draft problems unpublished");
+        // 老写入方（只写 id + body）入库的行：读到时自动补齐，不需要重启。
+        var late=Examples.All()[3] with {Id="legacy-c",Title="Late Arrival",Published=true,Rating=1700};
+        RawInsert(late.Id,Json.Write(late));
+        var afterLate=new Store(root,legacyDir).ProblemSummaries();
+        Assert(afterLate.Count==3&&afterLate[^1].Title=="Late Arrival"&&afterLate[^1].Rating==1700,"rows written without summary columns are backfilled on read");
+        // 重开同一份库：摘要列已持久化，读出来与回填后一致。
+        var reopened=new Store(root,legacyDir).ProblemSummaries();
+        Assert(reopened.Count==3&&reopened.Select(x=>x.Title).SequenceEqual(afterLate.Select(x=>x.Title)),"summaries survive a restart");
+    }
+    // —— 门禁自检（进程内）：归类正确的路由没有问题；没归类的写接口会被点名并让服务拒绝启动 ——
+    // （完整名单的对账由上面三个测试服务器的启动覆盖：名单里有任何一条对不上，服务器根本起不来。）
+    {
+        var classified=WebApplication.CreateBuilder().Build();
+        classified.MapPost("/api/contests",()=>Results.Ok());classified.MapPost("/api/submissions",()=>Results.Ok());classified.MapGet("/api/problems",()=>Results.Ok());
+        Assert(ApiGates.ClassificationProblems(classified).Count==0,"classified write routes pass the startup gate self-check");
+        var unclassified=WebApplication.CreateBuilder().Build();
+        unclassified.MapPost("/api/sneaky/new-endpoint",()=>Results.Ok());
+        Assert(ApiGates.ClassificationProblems(unclassified).Any(problem=>problem.StartsWith("POST /api/sneaky/new-endpoint")),"an unclassified write route is named by the startup gate self-check");
+    }
+    // —— 零散收口：未知 /api 路径返回 404 JSON；daily 的 date 必须是真实日期；审计日志落盘 ——
+    Assert((await Request("GET","/features"))["tzOffsetMinutes"]!.GetValue<int>()==0,"the test server splits days in UTC as configured by ACM_TZ_OFFSET");
+    using(var unknownApi=await client.GetAsync("/api/no-such-endpoint"))
+    {
+        string unknownText=await unknownApi.Content.ReadAsStringAsync();
+        Assert(unknownApi.StatusCode==HttpStatusCode.NotFound&&unknownText.Contains("接口不存在"),"unknown api paths answer 404 JSON instead of the SPA shell");
+    }
+    using(var badDate=await client.GetAsync("/api/daily?date=not-a-date"))
+        Assert(badDate.StatusCode==HttpStatusCode.BadRequest&&(await badDate.Content.ReadAsStringAsync()).Contains("日期格式"),"daily rejects malformed date parameters");
+    using(var wrongAdminToken=await client.PostAsync("/api/auth",new StringContent(Json.Write(new{token="definitely-wrong"}),Encoding.UTF8,"application/json")))
+        Assert(wrongAdminToken.StatusCode==HttpStatusCode.Unauthorized,"a wrong admin token is rejected");
+    {
+        // 服务进程正持有当天的日志文件（追加写）：读取方必须允许共享读写，否则是共享冲突。
+        string auditPath=Path.Combine(evidence,"logs",$"judge-{DateTime.UtcNow:yyyyMMdd}.log");
+        string auditText="";
+        if(File.Exists(auditPath))
+        {
+            using var auditFile=new FileStream(auditPath,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
+            using var auditReader=new StreamReader(auditFile);
+            auditText=auditReader.ReadToEnd();
+        }
+        Assert(auditText.Contains("audit admin-write by admin")&&auditText.Contains("POST /api/problems ->")&&auditText.Contains("audit admin-login by anonymous"),"admin writes and admin login attempts reach the audit log");
     }
     Assert((await Request("GET","/submissions")).AsArray().Count>=4,"history persisted after restart");
     await Request("DELETE","/problems/"+p.Id);Assert((await Request("GET","/submissions/"+id))["result"]!["status"]!.GetValue<string>()=="AC","deleting problem preserves submissions");

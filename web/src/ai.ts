@@ -7,6 +7,7 @@ import { generateText } from 'ai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { modeInfo, type Problem } from './types';
 import { extractJson } from './domain/aiJson';
+import { toWireMessages, type WireRole } from './domain/aiWire';
 import { hintSystem, hintPrompt, normalizeHints, diagnosisSystem, diagnosisPrompt, normalizeDiagnosis, recapSystem, recapPrompt, type Diagnosis, type TutorContext } from './domain/aiTutor';
 
 export interface AiConfig { base: string; key: string; model: string }
@@ -28,14 +29,14 @@ function requireConfig(): AiConfig {
   return c;
 }
 // AI SDK 的 OpenAI 兼容模型实例（浏览器直连，Authorization 由 provider 注入）。
-function getModel(temperature = 0, maxOutputTokens?: number) {
+function getModel(maxOutputTokens?: number) {
   const c = requireConfig();
   const provider = createOpenAICompatible({ baseURL: c.base.trim(), apiKey: c.key.trim(), name: 'acm-ai' });
   return provider.languageModel(c.model.trim());
 }
 
 // 薄 fetch：直接调 OpenAI 兼容 /chat/completions。响应格式完全显式，用于兼容性降级与 JSON 模式。
-async function chatCompletionRaw(messages: { role: 'system' | 'user'; content: string }[], temperature: number, extraBody?: Record<string, unknown>): Promise<string> {
+async function chatCompletionRaw(messages: { role: WireRole; content: string }[], temperature: number, extraBody?: Record<string, unknown>): Promise<string> {
   const c = requireConfig();
   const url = c.base.trim().replace(/\/+$/, '') + '/chat/completions';
   let res: Response;
@@ -59,13 +60,11 @@ async function chatCompletionRaw(messages: { role: 'system' | 'user'; content: s
   if (typeof content !== 'string') throw new Error('AI 服务响应缺少 choices[0].message.content');
   return content;
 }
-function toMessages(messages: ChatMessages) {
-  return messages.map(([role, content]) => ({ role: role as 'system' | 'user', content }));
-}
 
-// 结构化输出三级降级，规避部分 OpenAI 兼容服务不支持 response_format json_schema 的 400：
-// 1) AI SDK generateObject（JSON 模式）；2) response_format json_object + 提示词约束（薄 fetch）；
-// 3) 纯文本补全 + 本地提取 JSON 并用 zod 校验（薄 fetch）。三级都失败才抛首个错误。
+// 结构化输出两级降级，规避部分 OpenAI 兼容服务不支持 response_format 的 400：
+// 1) response_format json_object + 提示词约束（薄 fetch）；
+// 2) 纯文本补全 + 本地提取 JSON 并用 zod 校验（薄 fetch）。两级都失败才抛首个错误。
+// 角色名经 toWireMessages 转成线上格式（human -> user），否则严格的服务端会直接 400。
 type ChatMessages = [string, string][];
 function parseSchemaText<T>(text: string, schema: z.ZodType<T>): T | null {
   const json = extractJson(text);
@@ -74,7 +73,6 @@ function parseSchemaText<T>(text: string, schema: z.ZodType<T>): T | null {
   catch { return null; }
 }
 async function structuredCall<T>(temperature: number, schema: z.ZodType<T>, shapeHint: string, messages: ChatMessages): Promise<T> {
-  const model = getModel(temperature);
   const jsonPrompt: ChatMessages = [
     ['system', String(messages[0][1]) + '\n\n只输出一个 JSON 对象（不要解释文字、不要代码围栏）。JSON 字段：' + shapeHint],
     ['human', String(messages[1][1])],
@@ -82,14 +80,14 @@ async function structuredCall<T>(temperature: number, schema: z.ZodType<T>, shap
   const attempts: (() => Promise<T>)[] = [
     // response_format json_object（多数兼容服务支持；响应由本地 zod 校验，不依赖 SDK 的解析器）。
     async () => {
-      const content = await chatCompletionRaw(toMessages(jsonPrompt), temperature, { response_format: { type: 'json_object' } });
+      const content = await chatCompletionRaw(toWireMessages(jsonPrompt), temperature, { response_format: { type: 'json_object' } });
       const out = parseSchemaText(content, schema);
       if (out === null) throw new Error('json_object 模式下模型输出无法通过 schema 校验');
       return out;
     },
     // 纯文本补全 + 本地提取 JSON（任何 OpenAI 兼容服务都支持）。
     async () => {
-      const content = await chatCompletionRaw(toMessages(jsonPrompt), temperature);
+      const content = await chatCompletionRaw(toWireMessages(jsonPrompt), temperature);
       const out = parseSchemaText(content, schema);
       if (out === null) throw new Error('纯文本模式下模型输出无法通过 schema 校验');
       return out;
@@ -130,7 +128,7 @@ function describe(p: Problem): string {
 
 // 纯文本补全：结构化之外的通用出口（翻译 / 标程起草 / 测试连接 / AI 周报）。
 export async function completeText(temperature: number, system: string, prompt: string, maxOutputTokens = 8192): Promise<string> {
-  const model = getModel(temperature, maxOutputTokens);
+  const model = getModel(maxOutputTokens);
   const res = await generateText({ model, system, prompt, temperature, maxOutputTokens });
   return res.text.trim();
 }

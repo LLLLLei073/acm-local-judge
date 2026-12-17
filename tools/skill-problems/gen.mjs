@@ -50,23 +50,27 @@ async function waitSubmission(id, timeoutMs = 240000) {
 // 题面样例区：factory.statement 模板自带 ```in/```out 围栏，这里只填内容，别再补围栏。
 const SAMPLE_MARK = '（样例答案由评测机以标准答案计算生成）';
 async function finishOne(def, pid) {
+  const note = {};
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
       try { await api('POST', `/problems/${pid}/answers`, {}); break; }
       catch (e) { if (attempt === 1 || !String(e).includes('运行超时')) throw e; await sleep(2500); }
     }
     // 展示型样例（01）被判题排除，答案需显式点名计算，题面样例区才有真实输出。
-    try { await api('POST', `/problems/${pid}/answers`, { names: ['01'] }); } catch { /* 样例计算失败不阻塞发布 */ }
+    try { await api('POST', `/problems/${pid}/answers`, { names: ['01'] }); }
+    catch (e) { note.sampleError = String(e.message ?? e).slice(0, 200); }
+    // 题目此刻仍是草稿：先验证，AC 之后才发布（与 README 的「verify 全 AC 后发布」一致），
+    // 验证不过的题不会以已发布状态留在题库里。
+    const verify = await api('POST', '/submissions', { problemId: pid, source: def.sol, purpose: 'verify' });
+    const status = await waitSubmission(verify.id);
+    if (status !== 'AC') return { title: def.t, id: pid, status: 'verify-' + status, ...note };
     const full = await api('GET', '/problems/' + pid);
     let stmt = full.statement;
     if (stmt.includes(SAMPLE_MARK)) stmt = stmt.replace(SAMPLE_MARK, (full.tests[0].answer || '').replace(/\n$/, ''));
     await api('PUT', '/problems/' + pid, { ...full, statement: stmt, published: true });
-    const verify = await api('POST', '/submissions', { problemId: pid, source: def.sol, purpose: 'verify' });
-    const status = await waitSubmission(verify.id);
-    if (status !== 'AC') return { title: def.t, id: pid, status: 'verify-' + status };
-    return { title: def.t, id: pid, status: 'ok' };
+    return { title: def.t, id: pid, status: 'ok', ...note };
   } catch (e) {
-    return { title: def.t, id: pid, status: 'error', error: String(e.message ?? e).slice(0, 300) };
+    return { title: def.t, id: pid, status: 'error', error: String(e.message ?? e).slice(0, 300), ...note };
   }
 }
 
@@ -109,7 +113,7 @@ for (const [name, list] of all) {
     if (done >= limit) break;
     const r = await createOne(def);
     report.push({ group: name, ...r });
-    console.log(`[${name}] ${r.status.padEnd(9)} ${r.title}${r.error ? ' — ' + r.error : ''}`);
+    console.log(`[${name}] ${r.status.padEnd(9)} ${r.title}${r.error ? ' — ' + r.error : ''}${r.sampleError ? '（样例答案计算失败：' + r.sampleError + '）' : ''}`);
     done++;
     await sleep(300);
   }

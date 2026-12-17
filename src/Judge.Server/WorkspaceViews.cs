@@ -6,7 +6,7 @@ public static class WorkspaceViews
 {
     // 个人成长值定级阈值（XP = 10×去重 AC + 5×已掌握复习 + 2×活跃天 + 当前连击）；等级名称在前端 domain/stats.ts。
     public static readonly int[] XpThresholds = [0, 100, 300, 700, 1500, 3000, 6000];
-    // UTC 周一为一周起点（周目标与周聚合统一口径）。
+    // 周一为一周起点（周目标与周聚合统一口径）；入参是站点时区下的日历日。
     public static DateOnly WeekStart(DateOnly day) => day.AddDays(-(((int)day.DayOfWeek + 6) % 7));
 
     public static void MapWorkspaceEndpoints(this WebApplication app)
@@ -16,6 +16,10 @@ public static class WorkspaceViews
             var user = ctx.Items["acmUser"] as User;
             var rows = user == null ? [] : s.QuerySubmissions(userId: user.Id, limit: null);
             var now = DateTimeOffset.UtcNow;
+            // 日历口径（日 / 周 / 月）一律按站点时区：提交时刻先换算到站点本地时间再取日期。
+            var tz = SiteClock.Offset(s.Data);
+            DateOnly DayOf(DateTimeOffset at) => DateOnly.FromDateTime(at.ToOffset(tz).DateTime);
+            var today = DayOf(now);
             var hidden = s.Contests().Where(c => c.Phase(now) == "upcoming").SelectMany(c => c.ProblemIds).ToHashSet();
             var visible = s.ProblemSummaries().Where(p => p.Published && !hidden.Contains(p.Id)).Select(p => p.Id).ToHashSet();
             var solved = rows.Where(x => x.Status == "AC" && visible.Contains(x.ProblemId)).Select(x => x.ProblemId).Distinct().ToArray();
@@ -32,31 +36,31 @@ public static class WorkspaceViews
             var verdictCounts = windowRows.GroupBy(x => x.Status).ToDictionary(g => g.Key, g => g.Count());
             var monthly = Enumerable.Range(0, 12).Select(offset =>
             {
-                var month = now.AddMonths(offset - 11);
-                var monthRows = rows.Where(x => x.CreatedAt.Year == month.Year && x.CreatedAt.Month == month.Month).ToList();
+                var month = now.ToOffset(tz).AddMonths(offset - 11);
+                var monthRows = rows.Where(x => { var local = x.CreatedAt.ToOffset(tz).DateTime; return local.Year == month.Year && local.Month == month.Month; }).ToList();
                 return new { month = month.ToString("yyyy-MM"), submissions = monthRows.Count, accepted = monthRows.Count(x => x.Status == "AC") };
             });
             // 按日期分组一次，近 7 天条 / 年热力图 / 活跃天数共用。
-            var byDate = rows.GroupBy(x => x.CreatedAt.UtcDateTime.Date).ToDictionary(g => g.Key, g => g.ToList());
+            var byDate = rows.GroupBy(x => DayOf(x.CreatedAt)).ToDictionary(g => g.Key, g => g.ToList());
             var activity = Enumerable.Range(0, 7).Select(offset =>
             {
-                var day = now.UtcDateTime.Date.AddDays(offset - 6);
+                var day = today.AddDays(offset - 6);
                 var daily = byDate.GetValueOrDefault(day) ?? [];
                 return new { date = day.ToString("yyyy-MM-dd"), submissions = daily.Count, accepted = daily.Count(x => x.Status == "AC") };
             });
             var yearActivity = Enumerable.Range(0, 365).Select(offset =>
             {
-                var day = now.UtcDateTime.Date.AddDays(-offset);
+                var day = today.AddDays(-offset);
                 var daily = byDate.GetValueOrDefault(day) ?? [];
                 return new { date = day.ToString("yyyy-MM-dd"), submissions = daily.Count, accepted = daily.Count(x => x.Status == "AC") };
             });
             var activeDays = byDate.Count;
-            var windowActiveDays = windowRows.Select(x => x.CreatedAt.UtcDateTime.Date).Distinct().Count();
-            var streak = HonorsAuto.ComputeStreak(rows.Select(x => x.CreatedAt), DateOnly.FromDateTime(now.UtcDateTime.Date));
+            var windowActiveDays = windowRows.Select(x => DayOf(x.CreatedAt)).Distinct().Count();
+            var streak = HonorsAuto.ComputeStreak(rows.Select(x => x.CreatedAt), today, SiteClock.OffsetMinutes(s.Data));
             // 最长连续提交天数：去重日期升序后线性扫描（打断了就重数）。
             int longestStreak = 0, run = 0;
             DateOnly? previous = null;
-            foreach (var day in rows.Select(x => DateOnly.FromDateTime(x.CreatedAt.UtcDateTime.Date)).Distinct().OrderBy(d => d))
+            foreach (var day in byDate.Keys.OrderBy(d => d))
             {
                 run = previous.HasValue && day == previous.Value.AddDays(1) ? run + 1 : 1;
                 if (run > longestStreak) longestStreak = run;
@@ -69,11 +73,11 @@ public static class WorkspaceViews
                     firstAc[row.ProblemId] = row.CreatedAt;
             var ratingTimeline = firstAc.OrderBy(kv => kv.Value).Select(kv => new { problemId = kv.Key, title = summaries.GetValueOrDefault(kv.Key)?.Title ?? "（题目已删除）", rating = summaries.GetValueOrDefault(kv.Key)?.Rating ?? 0, firstAcAt = kv.Value });
             // —— 周聚合（周一为界，近 8 周，最新在前）与周目标进度 ——
-            var weekStart = WeekStart(DateOnly.FromDateTime(now.UtcDateTime.Date));
+            var weekStart = WeekStart(today);
             var weekly = Enumerable.Range(0, 8).Select(offset =>
             {
                 var ws = weekStart.AddDays(-offset * 7);
-                var accepted = rows.Where(x => x.Status == "AC" && DateOnly.FromDateTime(x.CreatedAt.UtcDateTime.Date) >= ws && DateOnly.FromDateTime(x.CreatedAt.UtcDateTime.Date) < ws.AddDays(7))
+                var accepted = rows.Where(x => x.Status == "AC" && DayOf(x.CreatedAt) >= ws && DayOf(x.CreatedAt) < ws.AddDays(7))
                     .Select(x => x.ProblemId).Distinct().Count();
                 return new { weekStart = ws.ToString("yyyy-MM-dd"), accepted };
             }).ToArray();

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Judge.Core;
 using Microsoft.Data.Sqlite;
 
@@ -24,6 +25,15 @@ public sealed class Store
         var hasUserId = false;
         using (var columns = command.ExecuteReader()) { while (columns.Read()) if (columns.GetString(1) == "userId") hasUserId = true; }
         if (!hasUserId) { command.CommandText = "ALTER TABLE submissions ADD COLUMN userId TEXT"; command.ExecuteNonQuery(); }
+        // 题库摘要列（见 ProblemSummaries）：老库缺列时原地补齐；已有行先留 NULL，由首次读取逐行回填。
+        command.CommandText = "PRAGMA table_info(problems)"; var summaryColumns = new HashSet<string>(StringComparer.Ordinal);
+        using (var columns = command.ExecuteReader()) { while (columns.Read()) summaryColumns.Add(columns.GetString(1)); }
+        foreach (var (name, type) in SummaryColumnTypes)
+            if (!summaryColumns.Contains(name)) { command.CommandText = "ALTER TABLE problems ADD COLUMN " + name + " " + type; command.ExecuteNonQuery(); }
+        // 索引定义变了（比如列有增减）就重建，不吃 IF NOT EXISTS 的旧定义。
+        command.CommandText = "SELECT sql FROM sqlite_master WHERE type='index' AND name='problems_summary'";
+        if (!string.Equals(Squash(command.ExecuteScalar() as string ?? ""), Squash(SummaryIndexSql), StringComparison.Ordinal))
+        { command.CommandText = "DROP INDEX IF EXISTS problems_summary"; command.ExecuteNonQuery(); command.CommandText = SummaryIndexSql; command.ExecuteNonQuery(); }
         if (ProblemSummaries().Count == 0 && !File.Exists(Path.Combine(Data, ".seeded")))
         {
             var seeded = new List<string>();
@@ -33,22 +43,80 @@ public sealed class Store
         }
     }
     private SqliteConnection Open() { var db = new SqliteConnection(Connection); db.Open(); return db; }
+    private static string Squash(string text) => string.Concat(text.Where(c => !char.IsWhiteSpace(c)));
     // 题库列表 / 比赛展示 / 排行榜只需要摘要字段；题目题体（含测试数据）动辄几十 MB，
-    // 每次请求都全量解析 SQLite 会把 /api/problems 拖到几十秒。这里维护一份内存摘要缓存，
-    // Save / Delete 增量维护；完整题体仍走 Problem(id) 单条读取。
+    // 每次请求都全量解析 SQLite 会把 /api/problems 拖到几十秒。
+    // 摘要存在 problems 表的独立列里，只经覆盖索引 problems_summary 读取：这些列排在题体之后，
+    // 直接从表里读要顺着溢出页链走过整个题体，等于每取一列都把库读一遍。
+    // 内存缓存由 Save / Delete 增量维护；完整题体仍走 Problem(id) 单条读取。
     // 新鲜度哨兵（行数 + 最大 rowid）：跨进程直写（测试夹具、运维脚本）绕过本进程的增量维护，
     // 哨兵只做一次极轻的 COUNT/MAX 查询，发现变化就整体重建；进程内写入后同步刷新哨兵。
     public sealed record ProblemSummary(string Id, string Title, JudgeMode Mode, Limits Limits, bool Published, int Rating, string AuthorId, List<string> Tags, int TestCount);
+    // 摘要列与类型：limits / tags 存紧凑 JSON，其余是标量。
+    private static readonly (string Name, string Type)[] SummaryColumnTypes = [("title", "TEXT"), ("mode", "TEXT"), ("limits", "TEXT"), ("published", "INTEGER"), ("rating", "INTEGER"), ("authorId", "TEXT"), ("tags", "TEXT"), ("testCount", "INTEGER")];
+    private const string SummaryIndexSql = "CREATE INDEX problems_summary ON problems(id,title,mode,limits,published,rating,authorId,tags,testCount)";
+    private const string ProblemUpsert = "INSERT INTO problems(id,body,title,mode,limits,published,rating,authorId,tags,testCount) VALUES($id,$body,$title,$mode,$limits,$published,$rating,$authorId,$tags,$testCount) ON CONFLICT(id) DO UPDATE SET body=excluded.body,title=excluded.title,mode=excluded.mode,limits=excluded.limits,published=excluded.published,rating=excluded.rating,authorId=excluded.authorId,tags=excluded.tags,testCount=excluded.testCount";
     private readonly object summaryLock = new();
     private List<ProblemSummary>? summaryCache;
     private (int Count, long MaxRowId) summaryStamp;
     public List<ProblemSummary> ProblemSummaries()
     {
-        var stamp = SummaryStamp();
-        lock (summaryLock) { if (summaryCache != null && stamp == summaryStamp) return summaryCache.ToList(); }
-        var built = Problems().Select(p => new ProblemSummary(p.Id, p.Title, p.Mode, p.Limits, p.Published, p.Rating, p.AuthorId, p.Tags, p.Tests.Count)).ToList();
-        lock (summaryLock) { summaryCache = built; summaryStamp = stamp; }
-        return built.ToList();
+        lock (summaryLock)
+        {
+            var stamp = SummaryStamp();
+            if (summaryCache != null && stamp == summaryStamp) return summaryCache.ToList();
+            // 还有行没补摘要（老库首次启动，或被旧写入方绕过本类直接写了 id+body）：逐条读题体补齐后再读。
+            if (ReadSummaryRows() == null) BackfillSummaries();
+            var built = ReadSummaryRows() ?? [];
+            summaryCache = built; summaryStamp = SummaryStamp();
+            return built.ToList();
+        }
+    }
+    // 只经覆盖索引读摘要列；遇到尚未回填的行（title 为 NULL）返回 null。
+    private List<ProblemSummary>? ReadSummaryRows()
+    {
+        using var db = Open(); using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT id,title,mode,limits,published,rating,authorId,tags,testCount FROM problems INDEXED BY problems_summary ORDER BY rowid";
+        using var r = cmd.ExecuteReader(); var list = new List<ProblemSummary>();
+        while (r.Read())
+        {
+            if (r.IsDBNull(1)) return null;
+            list.Add(new ProblemSummary(r.GetString(0), r.GetString(1), Enum.Parse<JudgeMode>(r.GetString(2)), Json.Read<Limits>(r.GetString(3)), r.GetInt64(4) != 0, (int)r.GetInt64(5), r.GetString(6), Json.Read<List<string>>(r.GetString(7)), (int)r.GetInt64(8)));
+        }
+        return list;
+    }
+    // 逐行回填摘要列：一次只加载一条题体，大库首次升级要持续一会儿，只发生一次；
+    // 每行独立提交，中途被打断的话下次启动从剩下的行接着做。
+    private void BackfillSummaries()
+    {
+        List<string> pending;
+        using var db = Open(); using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT id FROM problems INDEXED BY problems_summary WHERE title IS NULL ORDER BY rowid";
+        using (var r = cmd.ExecuteReader()) { pending = []; while (r.Read()) pending.Add(r.GetString(0)); }
+        if (pending.Count == 0) return;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Console.WriteLine($"题库摘要回填：{pending.Count} 道题（升级后首次启动只此一次）");
+        foreach (var id in pending)
+        {
+            Problem problem;
+            try { problem = Problem(id) ?? throw new InvalidDataException("题体缺失"); }
+            catch (JsonException ex) { throw new InvalidDataException("题目 " + id + " 的题体无法解析：" + ex.Message, ex); }
+            cmd.CommandText = "UPDATE problems SET title=$title,mode=$mode,limits=$limits,published=$published,rating=$rating,authorId=$authorId,tags=$tags,testCount=$testCount WHERE id=$id";
+            cmd.Parameters.Clear(); cmd.Parameters.AddWithValue("$id", id); AddSummaryParameters(cmd, problem); cmd.ExecuteNonQuery();
+            // 一条几十 MB 的题体解析完就是几百 MB 的大对象，等 GC 自己回收会在一次性回填里堆到 1 GB 以上；
+            // 小内存服务器扛不住，这里逐条主动回收。
+            GC.Collect();
+        }
+        Console.WriteLine($"题库摘要回填完成，用时 {watch.Elapsed.TotalSeconds:F0} 秒");
+    }
+    // 摘要列参数：与 ProblemSummary 的字段一一对应。未经校验的老题体可能缺字段，按默认值落列。
+    private static void AddSummaryParameters(SqliteCommand cmd, Problem p)
+    {
+        cmd.Parameters.AddWithValue("$title", p.Title ?? ""); cmd.Parameters.AddWithValue("$mode", p.Mode.ToString());
+        cmd.Parameters.AddWithValue("$limits", System.Text.Json.JsonSerializer.Serialize(p.Limits ?? new Limits(), Json.Compact));
+        cmd.Parameters.AddWithValue("$published", p.Published ? 1 : 0); cmd.Parameters.AddWithValue("$rating", p.Rating);
+        cmd.Parameters.AddWithValue("$authorId", p.AuthorId ?? ""); cmd.Parameters.AddWithValue("$tags", System.Text.Json.JsonSerializer.Serialize(p.Tags ?? [], Json.Compact));
+        cmd.Parameters.AddWithValue("$testCount", p.Tests?.Count ?? 0);
     }
     private (int Count, long MaxRowId) SummaryStamp()
     {
@@ -81,17 +149,23 @@ public sealed class Store
         using var db = Open(); using var cmd = db.CreateCommand(); cmd.CommandText = "SELECT body FROM problems WHERE id=$id"; cmd.Parameters.AddWithValue("$id", id);
         return cmd.ExecuteScalar() is string s ? Json.Read<Problem>(s) : null;
     }
+    // 只问「在不在」时不取题体：大题体有几十 MB，为确认存在而整条解析一遍不划算。
+    private bool ProblemExists(string id)
+    {
+        using var db = Open(); using var cmd = db.CreateCommand(); cmd.CommandText = "SELECT 1 FROM problems WHERE id=$id"; cmd.Parameters.AddWithValue("$id", id);
+        return cmd.ExecuteScalar() is not null;
+    }
     public Problem Save(Problem problem, bool create)
     {
         problem.Validate(); if (create) problem.Id = Guid.NewGuid().ToString("N");
         if (!Guid.TryParseExact(problem.Id, "N", out _)) throw new InvalidDataException("无效题目编号");
-        if (!create && Problem(problem.Id) == null) throw new KeyNotFoundException("题目不存在");
+        if (!create && !ProblemExists(problem.Id)) throw new KeyNotFoundException("题目不存在");
         // An immutable version directory avoids exposing partly-written data to concurrent submissions.
         var dir = Path.Combine(Data, "problems", problem.Id, Guid.NewGuid().ToString("N")); Directory.CreateDirectory(dir);
         File.WriteAllText(Path.Combine(dir, "problem.json"), Json.Write(problem));
         foreach (var t in problem.Tests) { File.WriteAllText(Path.Combine(dir, t.Name + ".in"), t.Input); File.WriteAllText(Path.Combine(dir, t.Name + ".ans"), t.Answer); }
-        using var db = Open(); using var cmd = db.CreateCommand(); cmd.CommandText = "INSERT INTO problems(id,body) VALUES($id,$body) ON CONFLICT(id) DO UPDATE SET body=excluded.body";
-        cmd.Parameters.AddWithValue("$id", problem.Id); cmd.Parameters.AddWithValue("$body", Json.Write(problem)); cmd.ExecuteNonQuery();
+        using var db = Open(); using var cmd = db.CreateCommand(); cmd.CommandText = ProblemUpsert;
+        cmd.Parameters.AddWithValue("$id", problem.Id); cmd.Parameters.AddWithValue("$body", Json.Write(problem)); AddSummaryParameters(cmd, problem); cmd.ExecuteNonQuery();
         SummaryUpsert(problem);
         // 评测走 request.json 快照，版本目录只是存档：入库后尽力回收被取代的旧版本，防止数据题多次保存撑爆磁盘。
         // 正被占用的目录删不掉就留给定期清理（Retention）。
@@ -203,12 +277,15 @@ public sealed class Store
         if (removed)
         {
             // 账号删除后清掉其全部引用：题目的出题人绑定与比赛的出题/内测名单，避免后续保存被“不存在的账号”卡住。
-            // 这里要改写题体并落库，必须读完整 Problem；账号删除是低频管理操作，不走摘要缓存。
-            foreach (var problem in Problems().Where(p => p.AuthorId == id))
+            // 先按摘要定位受影响的题，再逐条读题体改写出题人：账号删除是低频管理操作，但不为此把整个题库读进内存。
+            foreach (var summary in ProblemSummaries().Where(p => p.AuthorId == id))
             {
+                var problem = Problem(summary.Id);
+                if (problem == null || problem.AuthorId != id) continue;
                 problem.AuthorId = "";
-                using var update = db.CreateCommand(); update.CommandText = "UPDATE problems SET body=$body WHERE id=$pid";
-                update.Parameters.AddWithValue("$body", Json.Write(problem)); update.Parameters.AddWithValue("$pid", problem.Id); update.ExecuteNonQuery();
+                using var update = db.CreateCommand(); update.CommandText = ProblemUpsert;
+                update.Parameters.AddWithValue("$id", problem.Id); update.Parameters.AddWithValue("$body", Json.Write(problem)); AddSummaryParameters(update, problem); update.ExecuteNonQuery();
+                SummaryUpsert(problem);
             }
             foreach (var contest in Contests().Where(c => c.SetterIds.Remove(id) | c.TesterIds.Remove(id)))
             {
@@ -520,14 +597,37 @@ public sealed class Store
         if (!Guid.TryParseExact(id, "N", out _)) throw new KeyNotFoundException("提交不存在");
         return Path.Combine(Data, "submissions", id);
     }
+    // Toolkit snapshots are shared: every submission used to carry a private copy of toolkit/
+    // (about 1.2 MB) although the vendored headers only change with a toolkit upgrade. The live
+    // toolkit is frozen once per content fingerprint under <data>/toolkit/<fingerprint>/, and
+    // rejudging passes the original snapshot path through untouched.
+    private static readonly object ToolkitGate = new();
+    private string ToolkitSnapshot(string source)
+    {
+        var files = Directory.GetFiles(source).OrderBy(p => Path.GetFileName(p), StringComparer.Ordinal).ToList();
+        var stamp = string.Join("\n", files.Select(p => { var info = new FileInfo(p); return info.Name + "|" + info.Length + "|" + info.LastWriteTimeUtc.Ticks; }));
+        var fingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(stamp)))[..16].ToLowerInvariant();
+        var dir = Path.Combine(Data, "toolkit", fingerprint);
+        lock (ToolkitGate)
+        {
+            if (files.Count > 0 && !File.Exists(Path.Combine(dir, Path.GetFileName(files[0]))))
+            {
+                Directory.CreateDirectory(dir);
+                foreach (var path in files) File.Copy(path, Path.Combine(dir, Path.GetFileName(path)), true);
+            }
+        }
+        return dir;
+    }
     public Submission AddSubmission(Problem problem, string source, string compiler, string? userId = null, string? originalToolkit = null)
     {
         if (string.IsNullOrEmpty(source) || source.Length > 1048576) throw new InvalidDataException("代码不能为空或超过 1 MiB");
         if (problem.Tests.Count == 0) throw new InvalidDataException("请先添加测试数据");
         var id = Guid.NewGuid().ToString("N"); var dir = SubmissionDir(id); Directory.CreateDirectory(dir);
-        var toolkit = Path.Combine(dir, "toolkit"); Directory.CreateDirectory(toolkit);
-        foreach (var path in Directory.GetFiles(originalToolkit ?? Path.Combine(Root, "toolkit"))) File.Copy(path, Path.Combine(toolkit, Path.GetFileName(path)));
+        var toolkit = originalToolkit ?? ToolkitSnapshot(Path.Combine(Root, "toolkit"));
         File.WriteAllText(Path.Combine(dir, "source.cpp"), source);
+        // meta.json is the small sidecar the submission views read (title, mode, limits, test
+        // count); request.json next to it is the full problem snapshot and can be tens of MB.
+        File.WriteAllText(Path.Combine(dir, "meta.json"), Json.Write(new SubmissionContext(problem.Title, problem.Mode, problem.Limits, problem.Tests.Count)));
         File.WriteAllText(Path.Combine(dir, "request.json"), Json.Write(new JudgeRequest(id, problem, source, compiler, toolkit, Path.Combine(dir, "work"))));
         File.WriteAllText(Path.Combine(dir, "result.json"), Json.Write(new JudgeResult()));
         var s = new Submission(id, problem.Id, problem.Title, problem.Mode, "Queued", DateTimeOffset.UtcNow, userId);

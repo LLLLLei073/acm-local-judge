@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-训练台与出题工作台正在进行整体重构：训练概览、账号隔离草稿、共享运行证据、自动断线恢复、数据配对预览、通信时序图和 AI 建议预览已实现。使用说明见 [工作台指南](docs/workbench-guide.md)，逐功能改造与验收进度见 [重构计划](docs/plans/2026-10-20-workbench-refactor.md)。与 [回解](https://github.com/LLLLLei073/contest-review) 的本地联动（每日计划自动抓取 + AC 回写）见 [回解联动](docs/review-bridge.md)。
+本机单人训练与面向校队/班级的比赛平台共用一套测评机：出题工作台（训练概览、账号隔离草稿、共享运行证据、自动断线恢复、数据配对预览、通信时序图、AI 建议预览）见 [工作台指南](docs/workbench-guide.md)，改造与验收记录见 [重构计划](docs/plans/2026-10-20-workbench-refactor.md)。与 [回解](https://github.com/LLLLLei073/contest-review) 的本地联动（每日计划自动抓取 + AC 回写）见 [回解联动](docs/review-bridge.md)。
 
 ## 启动
 
@@ -27,6 +27,16 @@ powershell -ExecutionPolicy Bypass -File scripts/start.ps1 -SkipBuild
 本站面向**浙江科技大学**成员：注册必须绑定学号（4–12 位数字，全站唯一），一个学号只能注册一个账号。选手端为**全站强制登录**：打开 OJ 需要用真实姓名、学号、邮箱注册（学号与邮箱唯一），之后以学号 + 密码登录，会话以 HttpOnly 签名 Cookie 保持 30 天（密钥 `sessionSecret` 首次启动生成并持久化到 `data/settings.json`，轮换即全员下线）。密码仅存 PBKDF2-SHA256 哈希。**管理端 `/admin` 与全部管理 API 始终需要访问令牌（本机回环也一样）**，令牌同时也可直接访问选手 API（提交不归属个人）。相关配置：`ACM_HOST`（监听地址）、`ACM_ALLOWED_HOSTS`（放行的 Host/Origin 域名白名单）、`ACM_TOKEN`（固定令牌）、`ACM_RATE_LIMIT`（每 IP 每分钟提交上限，默认 30，0 关闭）、`ACM_CF_API`（Codeforces API 地址，默认 `https://codeforces.com/api`，仅测试打桩时覆盖）。`GET /healthz` 提供存活探针（无认证）。
 
 绑定 Codeforces 需验证账号归属：申请验证码后把 CF 个人资料的 **Last name** 临时改为验证码，系统调用 CF 公开 API 核对通过才完成绑定并拉取 rating（榜单打开时对超过 1 小时的数据自动刷新）。**校内排行榜**提供三榜：**校内 rating 榜**（由 rated 比赛结算的站内 Elo，见下）、Codeforces rating 榜（仅绑定用户）与校内解题榜（按 AC 题数），用户可在个人设置中选择**匿名**——保留名次但隐藏姓名、学号与 CF 账号。
+
+## 个人训练站（单人模式）
+
+管理端「运行环境」打开**个人训练模式**后，整站按「只有站长一个人」运作，适合部署成自己的训练 OJ（低价公网部署见 [部署方案](docs/lowcost-deploy.md)）：
+
+- **账号**：第一个注册的账号即站长（「学号」字段此时按用户名使用），此后注册通道关闭；切回比赛模式不受影响。
+- **CF 抓题与回解联动对站长开放**：从 Codeforces 抓题入库、同步 **AC 历史**（已刷清单，按需把题抓进题库并打 `CF题号` 标签）、拉取**真赛题集**一键组模拟赛；比赛模式下这些接口只对管理员开放。
+- **模拟赛（VP）**：自选题目或一场 CF 真赛 + 时长，开赛后计时。模拟赛是私人比赛，不进公共比赛列表，进行中不显示排行榜；结束后出**赛后总结**（通过数、罚时、每题的提交序列与通过时刻），可让 AI 写一篇复盘笔记。
+- **错题本与间隔复习**：未过的题自动进错题本，按 1 / 2 / 4 / 7 / 15 天间隔复习，复习 AC 则顺延、走完即「已掌握」；每次可标注**错因**（看错题意 / 贪快没想清 / 算法不会 / 实现 bug / 边界没卡 / 其他），训练统计按错因给出弱项分布。
+- **个人数据备份**：个人设置里可导出 / 恢复错题本、笔记、题单与 CF 清单。
 
 ## 比赛系统（Codeforces / AtCoder 式）
 
@@ -53,7 +63,7 @@ powershell -ExecutionPolicy Bypass -File scripts/start.ps1 -SkipBuild
 1. 管理员首次访问 `/admin`，输入启动日志中的访问令牌登录；可在「运行环境」中配置 AI 助手（任意 OpenAI 兼容服务：DeepSeek / Kimi / 通义 / Ollama 等，仅保存在本浏览器）：填好 Base URL 与 Key 后点「获取模型」自动拉取可选模型列表，再「测试连接」验证。
 2. 在管理端选择内置题目或建题，设定类型、题面、资源限制；在「测试数据」中上传同名 `.in/.ans` 或手动编辑。新建题目默认为**草稿**，选手不可见。工作台支持**批量操作**：题目列表多选后批量评级、批量指定出题人、批量发布 / 下架（未评级题在发布时自动跳过并提示）。题目可标注**训练标签**（最多 8 个，OJ 题库按标签筛选、详情页展示 chips）；题目可**克隆为新草稿**；测试数据面板支持「**从题面提取样例**」——解析题面样例区的 `​```in/```out` 或「输入样例/输出样例」代码块，配对成测试点草稿；比赛排行榜可**导出 CSV**（含 BOM，Excel 直接打开）。已结束的封榜赛排行榜带「**滚榜**」按钮：从末位往上逐队揭晓排名变化（上升队伍高亮、可步进或自动播放），完整还原封榜前公开榜到最终榜的滚动过程。
 3. 特判/交互/多进程题在「判题程序」中填写相应 C++ 源码；工具头文件已内置。
-4. **AI 助手**（验题工作台单题页）可一键建议 CF 风格难度 rating、生成**强化测试数据**；还可一键 **AI 起草标程**（按题面生成 C++23 解法草稿，必须验证通过后才可信）。测试数据面板支持「**标程补全答案**」：对答案为空的测试点用标准答案沙箱运行后批量回填（无需手写 .ans）。交互 / 通信 / 多进程题的测试点可勾选「仅展示样例」——交互时序类数据不参与评测、验证与对拍（已发布题目至少保留一个参与评测的测试点）。：在题目约束范围内造最严苛的输入（顶格规模、极端值、最坏构造），由服务端编译标准答案自动算出答案后入库，专门卡掉复杂度不达标的提交。AI 客户端为 **Vercel AI SDK**（ai + @ai-sdk/openai-compatible；LangChain 已移除）：纯文本调用走 SDK，结构化输出按 `response_format: json_object` 发起并自动降级为纯文本 JSON 提取——不依赖服务端的 json_schema 支持（DeepSeek / Kimi 等主流兼容服务均可直连）。单题页新增「**AI 出题流水线**」：起草标程 → 验证（失败自动让 AI 修正，最多 2 轮）→ 强化数据 → 评级建议，逐步可视化、可中止，结果写回草稿待人工确认保存。
+4. **AI 助手**（验题工作台单题页）可一键建议 CF 风格难度 rating、生成**强化测试数据**；还可一键 **AI 起草标程**（按题面生成 C++23 解法草稿，必须验证通过后才可信）。测试数据面板支持「**标程补全答案**」：对答案为空的测试点用标准答案沙箱运行后批量回填（无需手写 .ans）。交互 / 通信 / 多进程题的测试点可勾选「仅展示样例」——交互时序类数据不参与评测、验证与对拍（已发布题目至少保留一个参与评测的测试点）。「**AI 强化数据**」在题目约束范围内造最严苛的输入（顶格规模、极端值、最坏构造），由服务端编译标准答案自动算出答案后入库，专门卡掉复杂度不达标的提交。AI 客户端为 **Vercel AI SDK**（ai + @ai-sdk/openai-compatible；LangChain 已移除）：纯文本调用走 SDK，结构化输出按 `response_format: json_object` 发起并自动降级为纯文本 JSON 提取——不依赖服务端的 json_schema 支持（DeepSeek / Kimi 等主流兼容服务均可直连）。单题页新增「**AI 出题流水线**」：起草标程 → 验证（失败自动让 AI 修正，最多 2 轮）→ 强化数据 → 评级建议，逐步可视化、可中止，结果写回草稿待人工确认保存。
 5. 为题目标注**难度 rating（100–3500）**——发布与加入比赛前都必须评级，可让 AI 建议；然后**用标准答案源码一键验题**，全部测试点（含强化数据）应全部通过；「暴力对拍」可粘贴一段慢程序确认强化数据真的能卡住它；「整题重测」把该题历史提交按当前数据全部重评。确认无误后点「发布」，题目立即对选手可见。工作台首页即全量题目的评审表格（评级/测试点/最近验证/发布状态）。
 6. 选手在 `/` 用真实姓名、学号、邮箱注册并登录；提交记录与排行榜按人归属。
 7. 选手在**题库**（参考 Codeforces 题库的紧凑表格）中选题：列有编号、题目、比赛、难度（CF 配色）、类型、测试点、**通过人数**和做题状态（按本人完整历史统计，已有 AC 不被后续失败覆盖），支持按关键词、**难度区间**、类型、比赛与状态（已解决/尝试过/未解决）筛选；**比赛**页按比赛浏览（含时间窗状态与倒计时），点击进入对应题库视图，或打开该比赛的 ICPC 排行榜。
@@ -96,7 +106,7 @@ Windows 上选手进程挂起创建、加入 Job 后恢复运行，关闭 Job �
 
 `data/judge.db` 保存题目和提交索引，`data/problems/` 保存题目版本及数据文件，`data/submissions/` 保存每次源码、快照、编译产物和日志。删除题目不删除历史快照。服务重启将未完成提交标记 Interrupted，不自动重复执行。备份时先停止服务，再复制整个 `data` 目录。
 
-源码结构：`src/Judge.Core` 是沙箱会话（Windows Job Objects / Linux rlimit+cgroups）和判题引擎；`src/Judge.Worker` 是独立执行入口；`src/Judge.Server` 是队列、SQLite、题目包和 HTTP API；`web` 是 Vue 工作台；`toolkit` 内置固定版本的 testlib 和 C++ manager SDK。
+源码结构：`src/Judge.Core` 是沙箱会话（Windows Job Objects / Linux rlimit+cgroups）和判题引擎；`src/Judge.Worker` 是独立执行入口；`src/Judge.Server` 是队列、SQLite、题目包和 HTTP API；`web` 是 Vue 工作台；`toolkit` 内置固定版本的 testlib 和 C++ manager SDK。服务端的 HTTP 接口按业务域拆在 `src/Judge.Server/*Endpoints.cs`，哪些接口要令牌、哪些要登录集中在 `ApiGates.cs`（启动时会自检每个接口都归了类）。
 
 ```powershell
 # 前端开发（另一个终端运行后端）
@@ -110,13 +120,15 @@ powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
 bash scripts/verify.sh
 ```
 
-自动测试使用真实 GCC 和系统沙箱（Windows Job Objects / Linux rlimit+cgroups）。日志、JSON 结果和临时数据库保存在 `artifacts/`，与 `data/` 分离。运行日志同时按天写入 `data/logs/judge-YYYYMMDD.log`（Microsoft 框架日志仅记录 Warning 以上）。可用 `ACM_ROOT`、`ACM_DATA`、`ACM_COMPILER`、`ACM_PARALLELISM`、`ACM_HOST`、`ACM_PORT`、`ACM_TOKEN`、`ACM_ALLOWED_HOSTS`、`ACM_RATE_LIMIT`、`ACM_CF_API` 配置后端。磁盘保留策略默认关闭：`ACM_RETAIN_PROBLEM_VERSIONS` / `ACM_RETAIN_SUBMISSIONS` 设为正整数后，后台每 6 小时清理超出的历史版本与已完结提交。同一数据目录只允许一个服务实例。
+推送到 GitHub 或提交 PR 后，仓库的 Actions 会在一台全新的 Linux 机器上自动跑同一套验收（配置在 `.github/workflows/verify.yml`）：先装前端依赖、跑前端单测并构建，再发布后端并依次跑四个测试套件。结果在仓库网页的 **Actions** 标签页里看；失败时可以在那次运行的页面底部下载测试证据。
+
+自动测试使用真实 GCC 和系统沙箱（Windows Job Objects / Linux rlimit+cgroups）。日志、JSON 结果和临时数据库保存在 `artifacts/`，与 `data/` 分离。运行日志同时按天写入 `data/logs/judge-YYYYMMDD.log`（Microsoft 框架日志仅记录 Warning 以上）。可用 `ACM_ROOT`、`ACM_DATA`、`ACM_COMPILER`、`ACM_PARALLELISM`、`ACM_HOST`、`ACM_PORT`、`ACM_TOKEN`、`ACM_ALLOWED_HOSTS`、`ACM_RATE_LIMIT`、`ACM_CF_API`、`ACM_TZ_OFFSET` 配置后端。站点时区默认 UTC+8：「今天」、连续打卡、周目标、每日一题都按它切分，`ACM_TZ_OFFSET` 可改（相对 UTC 的分钟数）。磁盘保留策略默认关闭：`ACM_RETAIN_PROBLEM_VERSIONS` / `ACM_RETAIN_SUBMISSIONS` 设为正整数后，后台每 6 小时清理超出的历史版本与已完结提交；服务器部署脚本默认把 `ACM_RETAIN_SUBMISSIONS` 设为 300。同一数据目录只允许一个服务实例。
 
 协议与格式详见 [协议文档](docs/protocols.md)，验收记录见 [验证报告](docs/verification.md)。
 
 ## 边界
 
-面向可信代码训练（本机个人使用，或校队/班级经服务器部署使用）。沙箱限制资源并管理进程树：Windows 不隔离文件、注册表和网络；Linux 在 cgroup/namespace 可用时收紧进程与内存边界，并尽力用网络 namespace 断网。**请勿用于运行陌生来源的恶意程序**；远程部署务必经反向代理启用 HTTPS。账号体系覆盖「区分谁提交了什么」：注册开放（任何能访问站点的人可注册），不做邮箱验证，不承诺抵御公网定向攻击；管理端仍以单一令牌把守，泄露令牌等于交出题库与全部提交源码。没有部分分或外部 OJ 包格式兼容；比赛支持时间窗、倒计时与 ICPC 罚时，但没有封榜。Codeforces 集成只读公开的 user.info 接口。
+面向可信代码训练（本机个人使用，或校队/班级经服务器部署使用）。沙箱限制资源并管理进程树：Windows 不隔离文件、注册表和网络；Linux 在 cgroup/namespace 可用时收紧进程与内存边界，并尽力用网络 namespace 断网。**两侧都不隔离文件系统**：选手程序与测评服务同账号运行，可以读到同一次评测里的测试点答案，也可以读到 `data/settings.json`（管理令牌）。个人训练站只有站长一个账号，可以接受；给班级或校队多账号使用前，需要先做独立沙箱账号或 bubblewrap 隔离。**请勿用于运行陌生来源的恶意程序**；远程部署务必经反向代理启用 HTTPS。账号体系覆盖「区分谁提交了什么」：注册开放（任何能访问站点的人可注册），不做邮箱验证，不承诺抵御公网定向攻击；管理端仍以单一令牌把守，泄露令牌等于交出题库与全部提交源码。没有部分分。Codeforces 集成只读取公开数据（user.info、contest.standings、user.status 与公开题面页），不代写任何内容。
 
 首次安装可能需要联网；启动失败会保留终端错误。若编译成功而程序提示缺失 MinGW DLL，请确认编译器同目录包含对应运行库。Monaco 编辑器按需加载，首次切换代码页会比题面稍慢。
 
