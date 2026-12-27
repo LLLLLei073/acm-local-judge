@@ -270,8 +270,10 @@ public sealed partial class Engine(JudgeRequest request, Action<JudgeResult>? pr
                 }
                 else throw new InvalidDataException("未知 manager 命令：" + type);
             }
-            foreach (var c in children.Values) await c.Runner.CloseInput();
+            // 非 AC 判定先取消仍在运行的子进程，再关闭 stdin：否则子进程可能抢在取消前因 EOF 异常退出，
+            // 把 manager 的 WA/PE 覆盖成 RE（Linux 上尤其容易触发）。
             if (verdict != "AC") foreach (var c in children.Values) if (!c.Runner.Completion.IsCompleted) c.Runner.Stop("Cancelled", "manager 结束会话");
+            foreach (var c in children.Values) await c.Runner.CloseInput();
             await manager.CloseInput();
             // AC is accepted only after every contestant exits successfully.
             await Task.WhenAll(observers);
