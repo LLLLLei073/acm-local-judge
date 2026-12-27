@@ -31,7 +31,8 @@ var publicSample=JsonNode.Parse(Json.Write(PublicViews.Problem(samplePrivacy)))!
 Assert(publicSample["communicationSample"]!["steps"]!.AsArray().Count==5,"public communication sample retains ordered routes");
 Assert(!publicSample.ToJsonString().Contains("HIDDEN_"),"public communication sample strips expectations and hidden test contents");
 Assert(publicSample["flow"]==null&&publicSample["communicationSample"]!["steps"]![0]!["content"]!.GetValue<string>()=="3\n","public sample renders the first test without exposing executable flow configuration");
-foreach(var invalid in new[] { Examples.All()[0] with {Tests=[new("CON","","")]}, Examples.All()[0] with {Limits=null!} })
+var badTestName=OperatingSystem.IsWindows()?"CON":"bad/name"; // CON 是 Windows 保留设备名；斜杠在所有平台都非法
+foreach(var invalid in new[] { Examples.All()[0] with {Tests=[new(badTestName,"","")]}, Examples.All()[0] with {Limits=null!} })
 {
     bool rejected=false;try{invalid.Validate();}catch(InvalidDataException){rejected=true;}Assert(rejected,"reject invalid problem fields");
 }
