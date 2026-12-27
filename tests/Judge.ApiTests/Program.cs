@@ -1941,6 +1941,7 @@ Assert(row["cells"]!.AsArray()[0]!["attempts"]!.GetValue<int>()==2,"frozen cell 
         }
         var cfData=JsonNode.Parse(await (await peerClient.GetAsync("/api/cf-history")).Content.ReadAsStringAsync())!;
         Assert(cfData["items"]!.AsArray().Count==2,"the cf history list holds the aggregated ac items");
+        await Task.Delay(3300); // 抓取节流：上面的回解桥手动同步刚抓完 1234:A/B，距本次导入须隔 3 秒，测试机快时这条会撞窗。
         using(var cfImport=await PeerJson("POST","/api/cf-history/import",new{key="1300:A"}))
         {
             cfImport.EnsureSuccessStatusCode();
