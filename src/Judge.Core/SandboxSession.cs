@@ -76,6 +76,9 @@ internal abstract class SandboxSession(Limits limits, CancellationToken token) :
             bool exited = HasExited;
             AfterPoll();
             cpu = CpuMilliseconds(); memory = PeakMemoryBytes();
+            // 进程可能在上一次轮询后、退出前一刻才越过内存上限（Windows 靠完成端口消息，Linux 靠 wait4
+            // 的 ru_maxrss / cgroup 峰值）；这里统一兜底，避免把已触顶的内存判成普通 RE/AC。
+            if (forced == null && memory > (long)limits.MemoryMiB * 1024 * 1024) Stop("MLE", "超过提交内存限制");
             if (token.IsCancellationRequested) Stop("Cancelled", "评测已取消");
             else if (cpu > limits.CpuMs) Stop("TLE", "超过 CPU 时间限制");
             else if (!exited && clock.Elapsed.TotalMilliseconds > limits.WallMs) Stop("TLE", "超过墙钟时间限制，可能在等待输入或未 flush");

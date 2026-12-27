@@ -25,6 +25,12 @@ internal sealed class LinuxProcessSession : SandboxSession
     private double mainCpuMs, descendantCpuMs;
     private long peakBytes;
     private bool useChildrenFile = true;
+    // wait4 自己回收子进程，拿到内核记录的 ru_maxrss：进程在 10ms 轮询间隙里快速退出
+    // （例如 malloc 触顶失败后立即 return）时，/proc 已消失，只有它能保住内存峰值。
+    private bool reaped;
+    private int rawExit;
+    private long maxRssBytes;
+    private int childPgid;
 
     public LinuxProcessSession(string executable, IEnumerable<string> arguments, string directory, Limits limits,
         CancellationToken token, Func<byte[], Task>? onOutput, int processLimit) : base(limits, token)
@@ -54,19 +60,53 @@ internal sealed class LinuxProcessSession : SandboxSession
         }
         catch { cgroup?.Dispose(); process.Dispose(); throw; }
     }
-    protected override bool HasExited { get { try { return process.HasExited; } catch (InvalidOperationException) { return true; } } }
+    protected override bool HasExited
+    {
+        get
+        {
+            if (reaped) return true;
+            try
+            {
+                if (childPgid <= 0)
+                {
+                    int pg = getpgid(pid), own = getpgid(0);
+                    if (pg > 0 && own > 0 && pg != own) childPgid = pg;
+                }
+                while (true)
+                {
+                    int r = wait4(pid, out int status, 1 /* WNOHANG */, out var usage);
+                    if (r == pid)
+                    {
+                        rawExit = DecodeWaitStatus(status);
+                        maxRssBytes = Math.Max(0L, usage.MaxRss) * 1024;
+                        if (maxRssBytes > peakBytes) peakBytes = maxRssBytes;
+                        reaped = true;
+                        return true;
+                    }
+                    if (r < 0 && Marshal.GetLastWin32Error() == 4) continue; // EINTR
+                    if (r < 0) { reaped = true; rawExit = 0; return true; }   // ECHILD：已被回收
+                    return false;
+                }
+            }
+            catch { reaped = true; return true; }
+        }
+    }
     protected override uint ExitCode
     {
         get
         {
-            int raw = process.ExitCode; // negative on Unix when killed by signal N
+            int raw = rawExit; // negative when killed by signal N
             return raw >= 0 ? (uint)raw : (uint)(128 - raw);
         }
     }
     protected override string ExitFailureNote(uint code)
+        => rawExit < 0 ? $"被信号 {-rawExit}（{SignalName(-rawExit)}）终止" : $"退出码 {code}";
+    private static int DecodeWaitStatus(int status)
     {
-        int raw = process.ExitCode;
-        return raw < 0 ? $"被信号 {-raw}（{SignalName(-raw)}）终止" : $"退出码 {code}";
+        int sig = status & 0x7f;
+        if (sig == 0) return (status >> 8) & 0xff; // WIFEXITED
+        if (sig != 0x7f) return -sig;              // WIFSIGNALED
+        return 0;
     }
     protected override double CpuMilliseconds()
     {
@@ -77,9 +117,10 @@ internal sealed class LinuxProcessSession : SandboxSession
     }
     protected override long PeakMemoryBytes()
     {
-        if (cgroup?.ReadNumber("memory.peak") is { } peak) return peak;
+        if (reaped && maxRssBytes > peakBytes) peakBytes = maxRssBytes;
+        if (cgroup?.ReadNumber("memory.peak") is { } peak) return Math.Max(peak, peakBytes);
         if (cgroup?.ReadNumber("memory.current") is { } current && current > peakBytes) { peakBytes = current; return peakBytes; }
-        MaybeScanTree();
+        if (!reaped) MaybeScanTree();
         var own = ReadStatusKb("VmHWM");
         if (own > peakBytes) peakBytes = own;
         return peakBytes;
@@ -102,11 +143,11 @@ internal sealed class LinuxProcessSession : SandboxSession
         try { if (cgroup?.Alive == true) File.WriteAllText(Path.Combine(cgroup.Path, "cgroup.kill"), "1"); } catch { }
         try
         {
-            int pgid = getpgid(pid), own = getpgid(0);
+            int pgid = childPgid > 0 ? childPgid : getpgid(pid), own = getpgid(0);
             if (pgid > 0 && own > 0 && pgid != own) kill(-pgid, 9);
         }
         catch { }
-        try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+        try { if (!reaped) process.Kill(entireProcessTree: true); } catch { }
     }
     protected override void Cleanup()
     {
@@ -261,6 +302,13 @@ internal sealed class LinuxProcessSession : SandboxSession
     }
     private static string SignalName(int sig) => sig switch { 2 => "SIGINT", 4 => "SIGILL", 6 => "SIGABRT", 8 => "SIGFPE", 9 => "SIGKILL", 11 => "SIGSEGV", 13 => "SIGPIPE", 15 => "SIGTERM", 24 => "SIGXCPU", 25 => "SIGXFSZ", _ => $"signal {sig}" };
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rusage
+    {
+        public long UtimeSec, UtimeUsec, StimeSec, StimeUsec, MaxRss;
+        public long Ixrss, Idrss, Isrss, Minflt, Majflt, Nswap, Inblock, Oublock, Msgsnd, Msgrcv, Nsignals, Nvcsw, Nivcsw;
+    }
+
     // Best-effort cgroup v2 delegation: when the judge runs under a delegated slice (or as root) each
     // session gets its own group with memory/pids limits, tree-wide peak counters and cgroup.kill.
     private sealed class Cgroup(string path)
@@ -328,4 +376,5 @@ internal sealed class LinuxProcessSession : SandboxSession
     [DllImport("libc", SetLastError = true)] private static extern int prlimit64(int pid, int resource, ref Rlimit limit, IntPtr old);
     [DllImport("libc", SetLastError = true)] private static extern int getpgid(int pid);
     [DllImport("libc", SetLastError = true)] private static extern int kill(int pid, int sig);
+    [DllImport("libc", SetLastError = true)] private static extern int wait4(int pid, out int status, int options, out Rusage usage);
 }
