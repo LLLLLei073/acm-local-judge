@@ -23,9 +23,11 @@ string Sent(CaseResult c, string from, string to) =>
 var good = await Run("multiset", problem, problem.ExampleSource, "AC");
 Assert(good.Cases.Count == 3 && good.Cases.All(c => c.Verdict == "AC"), "duplicates, unequal multiplicity, 64-bit values");
 var sample = good.Cases[0];
-Assert(Sent(sample, "manager", "1:0") == "3\n1 2 2\n1\r\n", "role 0 receives only a, then peer verdict");
-Assert(Sent(sample, "manager", "1:1") == "3\n2 1 2\n3\r\n1 2 2\r\n", "role 1 receives only b, then peer array");
-Assert(Sent(sample, "1:0", "manager") == "3\r\n1 2 2\r\n1\r\n" && Sent(sample, "1:1", "manager") == "1\r\n", "both roles provide final answers");
+// C++ stdout 按平台文本模式换行：Windows 为 CRLF，Linux 为 LF；这里按运行平台构造期望值。
+string NL = Environment.NewLine;
+Assert(Sent(sample, "manager", "1:0") == "3\n1 2 2\n1" + NL, "role 0 receives only a, then peer verdict");
+Assert(Sent(sample, "manager", "1:1") == "3\n2 1 2\n3" + NL + "1 2 2" + NL, "role 1 receives only b, then peer array");
+Assert(Sent(sample, "1:0", "manager") == "3" + NL + "1 2 2" + NL + "1" + NL && Sent(sample, "1:1", "manager") == "1" + NL, "both roles provide final answers");
 Assert(good.Cases.All(c => c.Instances.Count == 2 && c.CpuMs == c.Instances.Max(i => i.Run.Usage.CpuMs) &&
     c.MemoryBytes == c.Instances.Max(i => i.Run.Usage.MemoryBytes)), "resource usage is per-role maximum");
 var one = problem with { Tests = [problem.Tests[0]] };

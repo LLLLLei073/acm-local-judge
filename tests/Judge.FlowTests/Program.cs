@@ -58,7 +58,9 @@ Assert(store.Problem(saved.Id)!.Flow!.Steps[0].Id == "give-a", "SQLite preserves
 var good = await Run("relay", problem, problem.ExampleSource, "AC");
 Assert(good.Cases.Count == 2 && good.Cases.All(c => c.CpuMs == c.Instances.Max(r => r.Run.Usage.CpuMs) && c.MemoryBytes == c.Instances.Max(r => r.Run.Usage.MemoryBytes)), "multiple tests and maximum usage");
 string Sent(CaseResult c, string to) => Encoding.UTF8.GetString(c.Trace.Where(t => t.From == "manager" && t.To == to).SelectMany(t => Convert.FromBase64String(t.DataBase64)).ToArray());
-Assert(Sent(good.Cases[0], "1:0") == "3\n7\r\n" && Sent(good.Cases[0], "1:1") == "4\n3\r\n", "relay preserves CRLF exactly");
+// 角色程序输出的换行随平台文本模式而定（Windows CRLF / Linux LF），转发必须原样保留。
+string NL = Environment.NewLine;
+Assert(Sent(good.Cases[0], "1:0") == "3\n7" + NL && Sent(good.Cases[0], "1:1") == "4\n3" + NL, "relay preserves line endings exactly");
 await Run("wrong-answer", Fresh(), problem.ExampleSource.Replace("a + b", "a - b"), "WA");
 await Run("early-exit", Fresh(), "int main(){}", "WA");
 await Run("crash", Fresh(), "int main(){return 7;}", "RE");
